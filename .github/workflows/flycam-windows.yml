@@ -65,6 +65,17 @@ jobs:
           build-type: Release
           cache-variant: flycam
 
+      - name: Test FlyCam splash timing and window handoff
+        shell: pwsh
+        run: |
+          $splashBuildDir = Join-Path $env:RUNNER_TEMP "flycam-splash-tests"
+          cmake -S custom/test -B $splashBuildDir -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $splashBuildDir --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir $splashBuildDir --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Install dispatcher encryption dependency
         shell: pwsh
         run: uv pip install --python python -r dispatcher/requirements.txt

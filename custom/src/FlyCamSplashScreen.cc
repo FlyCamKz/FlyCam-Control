@@ -12,6 +12,10 @@
 #include <QtGui/QResizeEvent>
 #include <QtGui/QScreen>
 
+namespace {
+constexpr int MINIMUM_DISPLAY_MS = 2500;
+}
+
 FlyCamSplashScreen::FlyCamSplashScreen(QWindow *parent)
     : QWindow(parent)
 {
@@ -21,9 +25,54 @@ FlyCamSplashScreen::FlyCamSplashScreen(QWindow *parent)
     setTitle(QStringLiteral("FlyCam AeroScope/AgroScope Drone Control Center"));
     resize(840, 390);
 
+    _minimumDisplayTimer.setSingleShot(true);
+    _minimumDisplayTimer.setTimerType(Qt::PreciseTimer);
+    _minimumDisplayTimer.setInterval(MINIMUM_DISPLAY_MS);
+    connect(&_minimumDisplayTimer, &QTimer::timeout, this, &FlyCamSplashScreen::_finishIfReady);
+
     if (QScreen *screen = QGuiApplication::primaryScreen()) {
         const QRect availableGeometry = screen->availableGeometry();
         setPosition(availableGeometry.center() - QPoint(width() / 2, height() / 2));
+    }
+}
+
+void FlyCamSplashScreen::finish(QWindow *mainWindow)
+{
+    if (_readyToFinish) {
+        return;
+    }
+    _readyToFinish = true;
+    _mainWindow = mainWindow;
+
+    if (!mainWindow) {
+        // Do not leave an orphaned splash if creating the application window failed.
+        _minimumDisplayTimer.stop();
+        close();
+        return;
+    }
+
+    _mainWindowVisibility = mainWindow->visibility();
+    if (_mainWindowVisibility == QWindow::Hidden || _mainWindowVisibility == QWindow::AutomaticVisibility) {
+        _mainWindowVisibility = QWindow::Windowed;
+    }
+    mainWindow->hide();
+    _finishIfReady();
+}
+
+void FlyCamSplashScreen::_finishIfReady()
+{
+    if (!_readyToFinish || !_hasRendered || _minimumDisplayTimer.isActive()) {
+        return;
+    }
+
+    // Show the main window before closing the splash, preserving maximized/fullscreen state.
+    if (_mainWindow) {
+        _mainWindow->setVisibility(_mainWindowVisibility);
+    }
+    close();
+    if (_mainWindow && _mainWindowVisibility != QWindow::Minimized) {
+        _mainWindow->raise();
+        _mainWindow->requestActivate();
     }
 }
 
@@ -126,4 +175,11 @@ void FlyCamSplashScreen::_render()
     painter.end();
     _backingStore->endPaint();
     _backingStore->flush(dirtyRegion);
+
+    // Count from the first painted frame, not construction or the start of app.init().
+    // Repaints must not restart the countdown. No sleeps or nested event loop are needed.
+    if (!_hasRendered) {
+        _hasRendered = true;
+        _minimumDisplayTimer.start();
+    }
 }

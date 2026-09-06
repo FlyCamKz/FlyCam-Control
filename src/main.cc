@@ -7,7 +7,7 @@
 #ifdef QGC_CUSTOM_BUILD
     #include <memory>
 
-    #include <QtCore/QTimer>
+    #include <QtQuick/QQuickWindow>
 
     #include "FlyCamSplashScreen.h"
 #endif
@@ -50,8 +50,7 @@ int main(int argc, char *argv[])
 
 #ifdef QGC_CUSTOM_BUILD
     if (flyCamSplash) {
-        FlyCamSplashScreen *const splashWindow = flyCamSplash.get();
-        QTimer::singleShot(800, splashWindow, [splashWindow]() { splashWindow->close(); });
+        flyCamSplash->finish(app.mainRootWindow());
     }
 #endif
 
