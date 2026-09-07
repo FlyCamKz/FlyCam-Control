@@ -1,24 +1,23 @@
+#include "LogManager.h"
+#include "Platform.h"
 #include "QGCApplication.h"
 #include "QGCCommandLineParser.h"
-#include "LogManager.h"
 #include "QGCLoggingCategory.h"
-#include "Platform.h"
 
 #ifdef QGC_CUSTOM_BUILD
-    #include <memory>
+#include <QtQuick/QQuickWindow>
+#include <memory>
 
-    #include <QtQuick/QQuickWindow>
-
-    #include "FlyCamSplashScreen.h"
+#include "FlyCamSplashScreen.h"
 #endif
 
 #ifdef QGC_UNITTEST_BUILD
-    #include "UnitTestList.h"
+#include "UnitTestList.h"
 #endif
 
 QGC_LOGGING_CATEGORY_ON(MainLog, "Main")
 
-int main(int argc, char *argv[])
+int main(int argc, char* argv[])
 {
     // --- Parse command line arguments ---
     const auto args = QGCCommandLineParser::parse(argc, argv);
@@ -37,7 +36,7 @@ int main(int argc, char *argv[])
     std::unique_ptr<FlyCamSplashScreen> flyCamSplash;
     if (!app.runningUnitTests() && !app.simpleBootTest()) {
         flyCamSplash = std::make_unique<FlyCamSplashScreen>();
-        flyCamSplash->show();
+        flyCamSplash->showFullScreen();
         app.processEvents();
     }
 #endif
@@ -62,20 +61,20 @@ int main(int argc, char *argv[])
         using QGCCommandLineParser::AppMode;
         switch (QGCCommandLineParser::determineAppMode(args)) {
 #ifdef QGC_UNITTEST_BUILD
-        case AppMode::ListTests:
-        case AppMode::Test:
-            return QGCUnitTest::handleTestOptions(args);
+            case AppMode::ListTests:
+            case AppMode::Test:
+                return QGCUnitTest::handleTestOptions(args);
 #endif
-        case AppMode::BootTest:
-            if (!app.bootTestPassed()) {
-                qCCritical(MainLog) << "Simple boot test failed";
-                return EXIT_FAILURE;
-            }
-            qCInfo(MainLog) << "Simple boot test completed";
-            return EXIT_SUCCESS;
-        case AppMode::Gui:
-            qCInfo(MainLog) << "Starting application event loop";
-            return app.exec();
+            case AppMode::BootTest:
+                if (!app.bootTestPassed()) {
+                    qCCritical(MainLog) << "Simple boot test failed";
+                    return EXIT_FAILURE;
+                }
+                qCInfo(MainLog) << "Simple boot test completed";
+                return EXIT_SUCCESS;
+            case AppMode::Gui:
+                qCInfo(MainLog) << "Starting application event loop";
+                return app.exec();
         }
         Q_UNREACHABLE();
     };
