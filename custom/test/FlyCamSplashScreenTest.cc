@@ -1,5 +1,3 @@
-#include "FlyCamSplashScreen.h"
-
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QTimer>
 #include <QtGui/QExposeEvent>
@@ -10,11 +8,14 @@
 #include <QtTest/QSignalSpy>
 #include <QtTest/QTest>
 
+#include "FlyCamSplashScreen.h"
+
 class FlyCamSplashScreenTest : public QObject
 {
     Q_OBJECT
 
 private slots:
+
     void initTestCase()
     {
         QGuiApplication::setQuitOnLastWindowClosed(false);

@@ -16,10 +16,9 @@ namespace {
 constexpr int MINIMUM_DISPLAY_MS = 2500;
 constexpr int DESIGN_WIDTH = 840;
 constexpr int DESIGN_HEIGHT = 390;
-}
+}  // namespace
 
-FlyCamSplashScreen::FlyCamSplashScreen(QWindow *parent)
-    : QWindow(parent)
+FlyCamSplashScreen::FlyCamSplashScreen(QWindow* parent) : QWindow(parent)
 {
     setSurfaceType(QSurface::RasterSurface);
     _backingStore = std::make_unique<QBackingStore>(this);
@@ -32,13 +31,13 @@ FlyCamSplashScreen::FlyCamSplashScreen(QWindow *parent)
     _minimumDisplayTimer.setInterval(MINIMUM_DISPLAY_MS);
     connect(&_minimumDisplayTimer, &QTimer::timeout, this, &FlyCamSplashScreen::_finishIfReady);
 
-    if (QScreen *screen = QGuiApplication::primaryScreen()) {
+    if (QScreen* screen = QGuiApplication::primaryScreen()) {
         setScreen(screen);
         setGeometry(screen->geometry());
     }
 }
 
-void FlyCamSplashScreen::finish(QWindow *mainWindow)
+void FlyCamSplashScreen::finish(QWindow* mainWindow)
 {
     if (_readyToFinish) {
         return;
@@ -78,13 +77,13 @@ void FlyCamSplashScreen::_finishIfReady()
     }
 }
 
-void FlyCamSplashScreen::exposeEvent(QExposeEvent *event)
+void FlyCamSplashScreen::exposeEvent(QExposeEvent* event)
 {
     Q_UNUSED(event)
     _render();
 }
 
-void FlyCamSplashScreen::resizeEvent(QResizeEvent *event)
+void FlyCamSplashScreen::resizeEvent(QResizeEvent* event)
 {
     _backingStore->resize(event->size());
     _render();
@@ -112,8 +111,7 @@ void FlyCamSplashScreen::_render()
     // Keep the branding centered and proportional on any screen shape and DPI.
     // Paint the background before transforming so it covers the entire display.
     const qreal scale = qMin(qreal(width()) / DESIGN_WIDTH, qreal(height()) / DESIGN_HEIGHT);
-    painter.translate((width() - DESIGN_WIDTH * scale) / 2.0,
-                      (height() - DESIGN_HEIGHT * scale) / 2.0);
+    painter.translate((width() - DESIGN_WIDTH * scale) / 2.0, (height() - DESIGN_HEIGHT * scale) / 2.0);
     painter.scale(scale, scale);
 
     const QRectF cardRect(34.0, 34.0, 772.0, 310.0);
