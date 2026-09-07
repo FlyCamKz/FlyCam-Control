@@ -2,8 +2,11 @@
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QTimer>
+#include <QtGui/QExposeEvent>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QPixmap>
+#include <QtGui/QRegion>
+#include <QtGui/QScreen>
 #include <QtTest/QSignalSpy>
 #include <QtTest/QTest>
 
@@ -38,9 +41,12 @@ private slots:
 
         QElapsedTimer elapsed;
         elapsed.start();
-        splash.show();
+        splash.showFullScreen();
         QVERIFY(QTest::qWaitForWindowExposed(&splash));
-        QTimer::singleShot(2000, &splash, [&splash]() { splash.resize(841, 390); });
+        QTimer::singleShot(2000, &splash, [&splash]() {
+            QExposeEvent repaint(QRegion(QRect(QPoint(0, 0), splash.size())));
+            QCoreApplication::sendEvent(&splash, &repaint);
+        });
         QTRY_VERIFY_WITH_TIMEOUT(!splash.isVisible(), 4000);
         QVERIFY2(elapsed.elapsed() >= 2500, "Splash closed before its minimum display duration");
         QVERIFY2(elapsed.elapsed() < 4000, "A repaint restarted the splash countdown");
@@ -50,7 +56,7 @@ private slots:
     void waitsForSlowStartup()
     {
         FlyCamSplashScreen splash;
-        splash.show();
+        splash.showFullScreen();
         QVERIFY(QTest::qWaitForWindowExposed(&splash));
 
         QTimer startupTimer;
@@ -72,7 +78,7 @@ private slots:
         FlyCamSplashScreen splash;
         auto mainWindow = std::make_unique<QWindow>();
         splash.finish(mainWindow.get());
-        splash.show();
+        splash.showFullScreen();
         QVERIFY(QTest::qWaitForWindowExposed(&splash));
         mainWindow.reset();
         QTRY_VERIFY_WITH_TIMEOUT(!splash.isVisible(), 4000);
@@ -81,7 +87,21 @@ private slots:
     void failedStartupClosesSplash()
     {
         FlyCamSplashScreen splash;
-        splash.show();
+        splash.showFullScreen();
+        splash.finish(nullptr);
+        QVERIFY(!splash.isVisible());
+    }
+
+    void coversPrimaryScreen()
+    {
+        FlyCamSplashScreen splash;
+        splash.showFullScreen();
+        QVERIFY(QTest::qWaitForWindowExposed(&splash));
+        QCOMPARE(splash.visibility(), QWindow::FullScreen);
+        QCOMPARE(splash.screen(), QGuiApplication::primaryScreen());
+        QVERIFY(splash.screen());
+        QTRY_COMPARE_WITH_TIMEOUT(splash.geometry(), splash.screen()->geometry(), 2000);
+        QVERIFY(splash.flags().testFlag(Qt::FramelessWindowHint));
         splash.finish(nullptr);
         QVERIFY(!splash.isVisible());
     }

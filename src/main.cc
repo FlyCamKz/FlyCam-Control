@@ -37,7 +37,7 @@ int main(int argc, char *argv[])
     std::unique_ptr<FlyCamSplashScreen> flyCamSplash;
     if (!app.runningUnitTests() && !app.simpleBootTest()) {
         flyCamSplash = std::make_unique<FlyCamSplashScreen>();
-        flyCamSplash->show();
+        flyCamSplash->showFullScreen();
         app.processEvents();
     }
 #endif
