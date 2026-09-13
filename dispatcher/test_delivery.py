@@ -4,6 +4,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from .crypto import DataEncryptor
@@ -42,7 +43,7 @@ class DeliveryPassportTest(unittest.TestCase):
         self.assertIsNone(cleared["delivery"])
 
     def test_legacy_database_migration_is_additive_and_repeatable(self) -> None:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute(
                 "CREATE TABLE missions (id INTEGER PRIMARY KEY, created_at TEXT, updated_at TEXT, "
                 "name TEXT, status TEXT, vehicle_id INTEGER, origin TEXT, destination TEXT, "
@@ -72,7 +73,7 @@ class DeliveryPassportTest(unittest.TestCase):
             Database(self.path, encryptor=encryptor).get_mission(created["id"])["delivery"],
             self.passport,
         )
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             stored = connection.execute("SELECT delivery FROM missions").fetchone()[0]
         self.assertTrue(stored.startswith("flycam:v1:pilot-key:"))
         self.assertNotIn("PILOT-001", stored)
