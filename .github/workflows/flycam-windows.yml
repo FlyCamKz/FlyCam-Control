@@ -82,7 +82,7 @@ jobs:
 
       - name: Test dispatcher, encryption and analytics metadata
         shell: pwsh
-        run: python -m unittest -v dispatcher.test_crypto dispatcher.test_server analytics.test_video_analytics
+        run: python -m unittest -v dispatcher.test_crypto dispatcher.test_server dispatcher.test_delivery dispatcher.test_delivery_flow analytics.test_video_analytics custom.test.test_delivery_branding
 
       - name: Package dispatcher server
         shell: pwsh
@@ -159,7 +159,7 @@ jobs:
       - name: Verify executable
         uses: ./.github/actions/verify-executable
         with:
-          binary-path: ${{ runner.temp }}/flycam-build/Release/FlyCam-AeroScope-AgroScope-Control-Center.exe
+          binary-path: ${{ runner.temp }}/flycam-build/Release/FlyCam-Delivery.exe
           type: exe
           build-dir: ${{ runner.temp }}/flycam-build
 
@@ -180,7 +180,7 @@ jobs:
 
           $installDir = "${{ runner.temp }}\flycam-install-test"
           Start-Process -FilePath $installer.FullName -ArgumentList "/S", "/D=$installDir" -Wait -NoNewWindow
-          $installedBinary = Join-Path $installDir "bin\FlyCam-AeroScope-AgroScope-Control-Center.exe"
+          $installedBinary = Join-Path $installDir "bin\FlyCam-Delivery.exe"
           if (-not (Test-Path $installedBinary)) {
             throw "Installed FlyCam executable was not found"
           }
@@ -233,8 +233,64 @@ jobs:
             }
 
             $dashboard = Invoke-WebRequest -Uri "http://127.0.0.1:18088/" -TimeoutSec 2
-            if ($dashboard.StatusCode -ne 200 -or $dashboard.Content -notmatch "FlyCam") {
+            if ($dashboard.StatusCode -ne 200 -or $dashboard.Content -notmatch "FlyCam Delivery") {
               throw "FlyCam dispatcher dashboard verification failed"
+            }
+
+            $deliveryMission = @{
+              name = "Delivery packaging smoke test"
+              origin = "BASE-01"
+              destination = "BASE-01"
+              delivery = @{
+                orderReference = "CI-DELIVERY-001"
+                payloadMassKg = 1.25
+                packageCount = 1
+                handling = "ambient"
+                cargoDimensionsCm = @{ length = 20; width = 30; height = 40 }
+                routeDraft = @{
+                  scenario = "round_trip"
+                  warehouseSite = "BASE-01"
+                  deliverySite = "SITE-01"
+                }
+              }
+            } | ConvertTo-Json -Depth 4 -Compress
+            $createdMission = Invoke-RestMethod -Method Post `
+              -Uri "http://127.0.0.1:18088/api/v1/missions" `
+              -ContentType "application/json" -Body $deliveryMission
+            if ($createdMission.delivery.orderReference -ne "CI-DELIVERY-001") {
+              throw "FlyCam delivery passport packaging check failed"
+            }
+            $missions = Invoke-RestMethod -Uri "http://127.0.0.1:18088/api/v1/missions"
+            if (@($missions.missions).Count -ne 1 -or $missions.missions[0].delivery.payloadMassKg -ne 1.25) {
+              throw "FlyCam delivery passport persistence check failed"
+            }
+            if ($missions.missions[0].delivery.routeDraft.scenario -ne "round_trip" -or
+                $missions.missions[0].delivery.routeDraft.deliverySite -ne "SITE-01" -or
+                $missions.missions[0].delivery.cargoDimensionsCm.height -ne 40) {
+              throw "FlyCam delivery itinerary and dimensions packaging check failed"
+            }
+
+            $journalUri = "http://127.0.0.1:18088/api/v1/missions/$($createdMission.id)/delivery"
+            $transition = @{
+              state = "validated"
+              expectedRevision = 0
+              requestId = "CI-JOURNAL-001"
+            } | ConvertTo-Json -Compress
+            $recorded = Invoke-RestMethod -Method Post -Uri "$journalUri/transitions" `
+              -ContentType "application/json" -Body $transition
+            $replayed = Invoke-RestMethod -Method Post -Uri "$journalUri/transitions" `
+              -ContentType "application/json" -Body $transition
+            $journal = Invoke-RestMethod -Uri $journalUri
+            if ($recorded.replayed -or -not $replayed.replayed -or
+                $journal.revision -ne 1 -or $journal.state -ne "validated" -or
+                @($journal.history).Count -ne 1) {
+              throw "FlyCam delivery journal packaging check failed"
+            }
+            $preview = Invoke-RestMethod `
+              -Uri "http://127.0.0.1:18088/api/v1/missions/$($createdMission.id)/scenario-preview"
+            if ($preview.mode -ne "business_preview" -or $preview.commandsSent -ne $false -or
+                @($preview.steps).Count -ne 9) {
+              throw "FlyCam delivery scenario preview packaging check failed"
             }
 
             $telemetryOne = @{
@@ -286,8 +342,8 @@ jobs:
 
           $artifactDir = "${{ runner.temp }}\flycam-artifact"
           New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
-          Copy-Item $installer.FullName (Join-Path $artifactDir "FlyCam-AeroScope-AgroScope-Control-Center-Installer-x64.exe")
-          Copy-Item $installedBinary (Join-Path $artifactDir "FlyCam-AeroScope-AgroScope-Control-Center.exe")
+          Copy-Item $installer.FullName (Join-Path $artifactDir "FlyCam-Delivery-Installer-x64.exe")
+          Copy-Item $installedBinary (Join-Path $artifactDir "FlyCam-Delivery.exe")
           Copy-Item $installedDispatcher (Join-Path $artifactDir "FlyCam-Dispatcher-Server.exe")
           Copy-Item $installedAnalytics (Join-Path $artifactDir "FlyCam-Video-Analytics.exe")
           Copy-Item "analytics\README_RU.md" (Join-Path $artifactDir "FlyCam-Video-Analytics-README_RU.md")
@@ -295,7 +351,7 @@ jobs:
       - name: Upload Windows package
         uses: actions/upload-artifact@v7
         with:
-          name: FlyCam-AeroScope-AgroScope-Control-Center-Windows-x64
+          name: FlyCam-Delivery-Windows-x64
           path: ${{ runner.temp }}/flycam-artifact/*
           if-no-files-found: error
           retention-days: 30

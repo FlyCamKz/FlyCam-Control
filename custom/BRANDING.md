@@ -1,5 +1,14 @@
 # FlyCam branding assets
 
+## Delivery edition
+
+Working product name: **FlyCam Delivery**. Descriptor: **Drone Delivery Platform**.
+The Windows binary is `FlyCam-Delivery.exe`; the CI artifact is
+`FlyCam-Delivery-Windows-x64`. Partner names/logos are not embedded in the product.
+Original upstream component attributions and license notices are preserved.
+
+The fullscreen splash keeps its 2.5-second minimum and main-window handoff.
+
 ## FlyCam
 
 `res/Images/flycam_logo.png` was extracted without redrawing from the Word 97-2003

@@ -8,24 +8,29 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import ssl
 import sys
-from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 try:
-    from .crypto import DataEncryptor, DecryptionError, encryptor_from_environment
+    from .crypto import DataEncryptor, encryptor_from_environment
+    from .delivery_flow import TRANSITIONS, DeliveryConflict, scenario_preview, validate_transition
 except ImportError:
-    from crypto import DataEncryptor, DecryptionError, encryptor_from_environment
+    from crypto import DataEncryptor, encryptor_from_environment
+    from delivery_flow import TRANSITIONS, DeliveryConflict, scenario_preview, validate_transition
 
 LOGGER = logging.getLogger("flycam.dispatcher")
 MAX_REQUEST_BYTES = 1024 * 1024
@@ -50,9 +55,18 @@ def default_database_path() -> Path:
         return Path(configured_path)
 
     if os.name == "nt" and os.getenv("LOCALAPPDATA"):
-        return Path(os.environ["LOCALAPPDATA"]) / "FlyCam" / "Dispatcher" / "flycam-dispatcher.sqlite3"
+        return (
+            Path(os.environ["LOCALAPPDATA"]) / "FlyCam" / "Dispatcher" / "flycam-dispatcher.sqlite3"
+        )
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "FlyCam" / "Dispatcher" / "flycam-dispatcher.sqlite3"
+        return (
+            Path.home()
+            / "Library"
+            / "Application Support"
+            / "FlyCam"
+            / "Dispatcher"
+            / "flycam-dispatcher.sqlite3"
+        )
 
     state_root = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local" / "state"))
     return state_root / "flycam-dispatcher" / "flycam-dispatcher.sqlite3"
@@ -194,8 +208,20 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS security_audit_time
                     ON security_audit(occurred_at DESC);
+
+                CREATE TABLE IF NOT EXISTS delivery_journal (
+                    mission_id INTEGER NOT NULL REFERENCES missions(id),
+                    revision INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (mission_id, revision)
+                );
                 """
             )
+
+            # Additive migration: existing missions remain valid without a delivery passport.
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(missions)")}
+            if "delivery" not in columns:
+                connection.execute("ALTER TABLE missions ADD COLUMN delivery TEXT")
 
     def store_telemetry(self, payload: dict[str, Any]) -> None:
         vehicle_id = int(payload["vehicleId"])
@@ -265,8 +291,8 @@ class Database:
                 """
                 INSERT INTO missions(
                     created_at, updated_at, name, status, vehicle_id,
-                    origin, destination, scheduled_at, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    origin, destination, scheduled_at, notes, delivery
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     now,
@@ -278,6 +304,7 @@ class Database:
                     self._protect(payload.get("destination"), "missions.destination"),
                     payload.get("scheduledAt"),
                     self._protect(payload.get("notes"), "missions.notes"),
+                    self._encode_delivery(payload.get("delivery")),
                 ),
             )
             mission_id = int(cursor.lastrowid)
@@ -285,7 +312,9 @@ class Database:
 
     def get_mission(self, mission_id: int) -> dict[str, Any]:
         with self._connection() as connection:
-            row = connection.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
+            row = connection.execute(
+                "SELECT * FROM missions WHERE id = ?", (mission_id,)
+            ).fetchone()
         if row is None:
             raise KeyError(mission_id)
         return self._mission_row(row)
@@ -304,6 +333,7 @@ class Database:
             "destination": "destination",
             "scheduledAt": "scheduled_at",
             "notes": "notes",
+            "delivery": "delivery",
         }
         updates: list[str] = []
         values: list[Any] = []
@@ -311,6 +341,8 @@ class Database:
             if api_name in payload:
                 updates.append(f"{column_name} = ?")
                 value = payload[api_name]
+                if api_name == "delivery":
+                    value = self._encode_delivery(value)
                 if api_name in {"name", "origin", "destination", "notes"}:
                     value = self._protect(value, f"missions.{column_name}")
                 values.append(value)
@@ -321,12 +353,106 @@ class Database:
         values.append(utc_now())
         values.append(mission_id)
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if (
+                set(payload) & {"delivery", "origin", "destination"}
+                and connection.execute(
+                    "SELECT 1 FROM delivery_journal WHERE mission_id = ? LIMIT 1", (mission_id,)
+                ).fetchone()
+            ):
+                raise DeliveryConflict(
+                    "delivery passport and route are locked after journal creation"
+                )
             cursor = connection.execute(
                 f"UPDATE missions SET {', '.join(updates)} WHERE id = ?", values
             )
             if cursor.rowcount == 0:
                 raise KeyError(mission_id)
         return self.get_mission(mission_id)
+
+    def _delivery_records(self, connection: sqlite3.Connection, mission_id: int) -> list[dict]:
+        rows = connection.execute(
+            "SELECT revision, payload FROM delivery_journal WHERE mission_id = ? ORDER BY revision",
+            (mission_id,),
+        ).fetchall()
+        return [
+            json.loads(
+                self._unprotect(row["payload"], f"delivery_journal.{mission_id}.{row['revision']}")
+            )
+            for row in rows
+        ]
+
+    def delivery_progress(self, mission_id: int) -> dict:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM missions WHERE id = ?", (mission_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(mission_id)
+            records = self._delivery_records(connection, mission_id)
+            passport = records[0]["passport"] if records else self._mission_row(row)["delivery"]
+        state = records[-1]["state"] if records else "received"
+        return {
+            "missionId": mission_id,
+            "state": state,
+            "revision": len(records),
+            "allowedTransitions": list(TRANSITIONS[state]) if passport else [],
+            "passport": passport,
+            "history": records,
+            "evidenceSource": "operator_accounting",
+        }
+
+    def transition_delivery(self, mission_id: int, payload: Any, role: str | None) -> dict:
+        operation = validate_transition(payload)
+        with self._connection() as connection:
+            # Serialize both revision checking and the journal append across HTTP workers.
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM missions WHERE id = ?", (mission_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(mission_id)
+            records = self._delivery_records(connection, mission_id)
+            for record in records:
+                if record["operation"]["requestId"] == operation["requestId"]:
+                    if record["operation"] != operation:
+                        raise DeliveryConflict("requestId was already used with another operation")
+                    return {"missionId": mission_id, "event": record, "replayed": True}
+            revision = len(records)
+            if operation["expectedRevision"] != revision:
+                raise DeliveryConflict("delivery changed; reload its current revision")
+            state = records[-1]["state"] if records else "received"
+            if operation["state"] not in TRANSITIONS[state]:
+                raise DeliveryConflict(
+                    f"transition from {state} to {operation['state']} is not allowed"
+                )
+            passport = records[0]["passport"] if records else self._mission_row(row)["delivery"]
+            if not passport:
+                raise DeliveryConflict("a delivery passport is required")
+            if operation["state"] in {"validated", "scheduled"} and not passport.get("routeDraft"):
+                raise DeliveryConflict("a route draft is required before validation")
+            record = {
+                "revision": revision + 1,
+                "state": operation["state"],
+                "occurredAt": utc_now(),
+                "role": role,
+                "operation": operation,
+                "source": "operator_accounting",
+            }
+            if not records:
+                record["passport"] = passport
+            connection.execute(
+                "INSERT INTO delivery_journal(mission_id, revision, payload) VALUES (?, ?, ?)",
+                (
+                    mission_id,
+                    revision + 1,
+                    self._protect(
+                        json.dumps(record, ensure_ascii=False),
+                        f"delivery_journal.{mission_id}.{revision + 1}",
+                    ),
+                ),
+            )
+        return {"missionId": mission_id, "event": record, "replayed": False}
 
     def store_event(self, payload: dict[str, Any]) -> dict[str, Any]:
         received_at = utc_now()
@@ -507,7 +633,16 @@ class Database:
         connection.execute("DELETE FROM detections WHERE received_at < ?", (cutoff,))
         connection.execute("DELETE FROM security_audit WHERE occurred_at < ?", (cutoff,))
 
+    def _encode_delivery(self, delivery: dict[str, Any] | None) -> str | None:
+        if delivery is None:
+            return None
+        return self._protect(
+            json.dumps(delivery, ensure_ascii=False, separators=(",", ":")),
+            "missions.delivery",
+        )
+
     def _mission_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        delivery_json = self._unprotect(row["delivery"], "missions.delivery")
         return {
             "id": row["id"],
             "createdAt": row["created_at"],
@@ -519,6 +654,7 @@ class Database:
             "destination": self._unprotect(row["destination"], "missions.destination"),
             "scheduledAt": row["scheduled_at"],
             "notes": self._unprotect(row["notes"], "missions.notes"),
+            "delivery": json.loads(delivery_json) if delivery_json is not None else None,
         }
 
 
@@ -565,7 +701,106 @@ def _validate_mission(payload: Any, partial: bool = False) -> dict[str, Any]:
     for field in ("origin", "destination", "scheduledAt", "notes"):
         if field in payload and payload[field] is not None:
             payload[field] = str(payload[field])[:2000]
+    if "delivery" in payload and payload["delivery"] is not None:
+        payload["delivery"] = _validate_delivery(payload["delivery"])
     return payload
+
+
+def _validate_delivery(payload: Any) -> dict[str, Any]:
+    """Validate manually entered metadata, not aircraft eligibility or proof of receipt."""
+    if not isinstance(payload, dict):
+        raise ValueError("delivery must be an object or null")
+    allowed = {
+        "orderReference",
+        "payloadMassKg",
+        "packageCount",
+        "handling",
+        "cargoDimensionsCm",
+        "routeDraft",
+    }
+    if set(payload) - allowed:
+        raise ValueError("delivery contains unsupported fields")
+    reference = payload.get("orderReference")
+    if not isinstance(reference, str) or not 1 <= len(reference.strip()) <= 100:
+        raise ValueError("delivery.orderReference must contain 1 to 100 characters")
+    reference = reference.strip()
+    if any(ord(character) < 32 or ord(character) == 127 for character in reference):
+        raise ValueError("delivery.orderReference must not contain control characters")
+    mass = payload.get("payloadMassKg")
+    if isinstance(mass, bool) or not isinstance(mass, (int, float)):
+        raise ValueError("delivery.payloadMassKg must be a positive finite number")
+    try:
+        mass = float(mass)
+    except OverflowError as error:
+        raise ValueError("delivery.payloadMassKg must be a positive finite number") from error
+    if not math.isfinite(mass) or mass <= 0:
+        raise ValueError("delivery.payloadMassKg must be a positive finite number")
+    count = payload.get("packageCount", 1)
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 100:
+        raise ValueError("delivery.packageCount must be an integer between 1 and 100")
+    handling = payload.get("handling", "ambient")
+    if not isinstance(handling, str) or handling not in {"ambient", "chilled", "frozen"}:
+        raise ValueError("delivery.handling must be ambient, chilled or frozen")
+    result: dict[str, Any] = {
+        "orderReference": reference,
+        "payloadMassKg": mass,
+        "packageCount": count,
+        "handling": handling,
+    }
+    if "cargoDimensionsCm" in payload:
+        dimensions = payload["cargoDimensionsCm"]
+        if not isinstance(dimensions, dict) or set(dimensions) != {"length", "width", "height"}:
+            raise ValueError("delivery.cargoDimensionsCm must contain length, width and height")
+        normalized = {}
+        for axis, value in dimensions.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(
+                    f"delivery.cargoDimensionsCm.{axis} must be a positive finite number"
+                )
+            try:
+                number = float(value)
+            except OverflowError as error:
+                raise ValueError(
+                    f"delivery.cargoDimensionsCm.{axis} must be a positive finite number"
+                ) from error
+            if not math.isfinite(number) or number <= 0:
+                raise ValueError(
+                    f"delivery.cargoDimensionsCm.{axis} must be a positive finite number"
+                )
+            normalized[axis] = number
+        result["cargoDimensionsCm"] = normalized
+    if "routeDraft" in payload:
+        result["routeDraft"] = _validate_route_draft(payload["routeDraft"])
+    return result
+
+
+def _validate_route_draft(payload: Any) -> dict[str, str]:
+    """Store a business itinerary only; no coordinates, flight commands or release authority."""
+    if not isinstance(payload, dict):
+        raise ValueError("delivery.routeDraft must be an object")
+    scenario = payload.get("scenario")
+    fields_by_scenario = {
+        "round_trip": {"warehouseSite", "deliverySite"},
+        "one_way": {"warehouseSite", "deliverySite", "landingSite"},
+        "three_point": {"warehouseSite", "deliverySite", "startSite"},
+    }
+    if not isinstance(scenario, str) or scenario not in fields_by_scenario:
+        raise ValueError("delivery.routeDraft.scenario must be round_trip, one_way or three_point")
+    fields = fields_by_scenario[scenario]
+    if set(payload) != fields | {"scenario"}:
+        raise ValueError(
+            "delivery.routeDraft must contain exactly the sites required by its scenario"
+        )
+    result = {"scenario": scenario}
+    for field in sorted(fields):
+        site = payload[field]
+        if not isinstance(site, str) or not 1 <= len(site.strip()) <= 100:
+            raise ValueError(f"delivery.routeDraft.{field} must contain 1 to 100 characters")
+        site = site.strip()
+        if any(ord(character) < 32 or ord(character) == 127 for character in site):
+            raise ValueError(f"delivery.routeDraft.{field} must not contain control characters")
+        result[field] = site
+    return result
 
 
 def _validate_event(payload: Any) -> dict[str, Any]:
@@ -678,7 +913,7 @@ class DispatcherRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, message_format: str, *args: Any) -> None:
         LOGGER.info("%s - %s", self.address_string(), message_format % args)
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/":
             self._serve_file(self.web_root / "index.html", "text/html; charset=utf-8")
@@ -702,18 +937,42 @@ class DispatcherRequestHandler(BaseHTTPRequestHandler):
             return
 
         query = parse_qs(parsed.query)
+        parts = parsed.path.strip("/").split("/")
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v1", "missions"]
+            and parts[4] in {"delivery", "scenario-preview"}
+        ):
+            try:
+                progress = self.database.delivery_progress(int(parts[3]))
+                if parts[4] == "scenario-preview":
+                    route = (progress["passport"] or {}).get("routeDraft")
+                    if not route:
+                        raise ValueError("a route draft is required")
+                    progress = scenario_preview(route)
+                self._send_json(HTTPStatus.OK, progress)
+            except KeyError:
+                self._send_error_json(HTTPStatus.NOT_FOUND, "mission not found")
+            except ValueError as error:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+            return
         if parsed.path == "/api/v1/vehicles":
             self._send_json(HTTPStatus.OK, {"vehicles": self.database.list_vehicles()})
         elif parsed.path == "/api/v1/telemetry":
             try:
                 vehicle_id = int(query.get("vehicleId", [""])[0])
             except ValueError:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, "vehicleId query parameter is required")
+                self._send_error_json(
+                    HTTPStatus.BAD_REQUEST, "vehicleId query parameter is required"
+                )
                 return
             limit = _bounded_limit(query, default=300, maximum=5000)
             self._send_json(
                 HTTPStatus.OK,
-                {"vehicleId": vehicle_id, "telemetry": self.database.telemetry_history(vehicle_id, limit)},
+                {
+                    "vehicleId": vehicle_id,
+                    "telemetry": self.database.telemetry_history(vehicle_id, limit),
+                },
             )
         elif parsed.path == "/api/v1/missions":
             self._send_json(HTTPStatus.OK, {"missions": self.database.list_missions()})
@@ -741,20 +1000,30 @@ class DispatcherRequestHandler(BaseHTTPRequestHandler):
             )
         elif parsed.path == "/api/v1/security/audit":
             limit = _bounded_limit(query, default=100, maximum=1000)
-            self._send_json(
-                HTTPStatus.OK, {"audit": self.database.list_security_audit(limit)}
-            )
+            self._send_json(HTTPStatus.OK, {"audit": self.database.list_security_audit(limit)})
         else:
             self._send_error_json(HTTPStatus.NOT_FOUND, "not found")
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        permission = "mission" if parsed.path == "/api/v1/missions" else "ingest"
+        parts = parsed.path.strip("/").split("/")
+        delivery_action = (
+            len(parts) == 6
+            and parts[:3] == ["api", "v1", "missions"]
+            and parts[4:] == ["delivery", "transitions"]
+        )
+        permission = "mission" if parsed.path == "/api/v1/missions" or delivery_action else "ingest"
         if not self._authorized(permission):
             return
         try:
             payload = self._read_json()
-            if parsed.path == "/api/v1/telemetry":
+            if delivery_action:
+                result = self.database.transition_delivery(
+                    int(parts[3]), payload, self.authenticated_role
+                )
+                self._audit("delivery.transition", "allowed", detail=f"missionId={parts[3]}")
+                self._send_json(HTTPStatus.OK if result["replayed"] else HTTPStatus.CREATED, result)
+            elif parsed.path == "/api/v1/telemetry":
                 telemetry = _validate_telemetry(payload)
                 self.database.store_telemetry(telemetry)
                 self._send_json(HTTPStatus.ACCEPTED, {"accepted": True})
@@ -776,10 +1045,14 @@ class DispatcherRequestHandler(BaseHTTPRequestHandler):
                 )
             else:
                 self._send_error_json(HTTPStatus.NOT_FOUND, "not found")
+        except DeliveryConflict as error:
+            self._send_error_json(HTTPStatus.CONFLICT, str(error))
+        except KeyError:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "mission not found")
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
 
-    def do_PATCH(self) -> None:  # noqa: N802
+    def do_PATCH(self) -> None:
         parsed = urlparse(self.path)
         if not self._authorized("mission"):
             return
@@ -793,6 +1066,8 @@ class DispatcherRequestHandler(BaseHTTPRequestHandler):
             mission = self.database.update_mission(mission_id, payload)
             self._audit("mission.update", "allowed", detail=f"missionId={mission_id}")
             self._send_json(HTTPStatus.OK, mission)
+        except DeliveryConflict as error:
+            self._send_error_json(HTTPStatus.CONFLICT, str(error))
         except ValueError as error:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
         except KeyError:

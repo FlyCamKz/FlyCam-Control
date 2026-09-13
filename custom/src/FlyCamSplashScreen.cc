@@ -23,7 +23,7 @@ FlyCamSplashScreen::FlyCamSplashScreen(QWindow* parent) : QWindow(parent)
     setSurfaceType(QSurface::RasterSurface);
     _backingStore = std::make_unique<QBackingStore>(this);
     setFlags(Qt::SplashScreen | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
-    setTitle(QStringLiteral("FlyCam AeroScope/AgroScope Drone Control Center"));
+    setTitle(QStringLiteral("FlyCam Delivery — Drone Delivery Platform"));
     resize(DESIGN_WIDTH, DESIGN_HEIGHT);
 
     _minimumDisplayTimer.setSingleShot(true);
@@ -150,16 +150,15 @@ void FlyCamSplashScreen::_render()
     font.setLetterSpacing(QFont::AbsoluteSpacing, 0.0);
     painter.setFont(font);
     painter.setPen(QColor(QStringLiteral("#1D7F9D")));
-    painter.drawText(QRectF(420.0, 151.0, 345.0, 38.0), Qt::AlignLeft | Qt::AlignVCenter,
-                     QStringLiteral("AeroScope / AgroScope"));
+    painter.drawText(QRectF(420.0, 151.0, 345.0, 38.0), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("Delivery"));
 
-    font.setPixelSize(18);
+    font.setPixelSize(16);
     font.setWeight(QFont::Medium);
-    font.setLetterSpacing(QFont::AbsoluteSpacing, 2.0);
+    font.setLetterSpacing(QFont::AbsoluteSpacing, 1.4);
     painter.setFont(font);
     painter.setPen(QColor(QStringLiteral("#354550")));
     painter.drawText(QRectF(420.0, 196.0, 345.0, 32.0), Qt::AlignLeft | Qt::AlignVCenter,
-                     QStringLiteral("DRONE CONTROL CENTER"));
+                     QStringLiteral("DRONE DELIVERY PLATFORM"));
 
     painter.fillRect(QRectF(420.0, 244.0, 310.0, 2.0), QColor(QStringLiteral("#1D7F9D")));
 
@@ -169,15 +168,14 @@ void FlyCamSplashScreen::_render()
     painter.setFont(font);
     painter.setPen(QColor(QStringLiteral("#667985")));
     painter.drawText(QRectF(420.0, 259.0, 345.0, 42.0), Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
-                     QStringLiteral("Multi-vehicle control  •  Telemetry  •  Analytics"));
+                     QStringLiteral("Orders  •  Fleet operations  •  Cargo telemetry"));
 
     font.setPixelSize(10);
     font.setWeight(QFont::Normal);
     font.setLetterSpacing(QFont::AbsoluteSpacing, 1.8);
     painter.setFont(font);
     painter.setPen(QColor(QStringLiteral("#A9BCC9")));
-    painter.drawText(QRectF(0.0, 360.0, DESIGN_WIDTH, 20.0), Qt::AlignCenter,
-                     QStringLiteral("FLYCAM AEROSCOPE/AGROSCOPE"));
+    painter.drawText(QRectF(0.0, 360.0, DESIGN_WIDTH, 20.0), Qt::AlignCenter, QStringLiteral("FLYCAM DELIVERY"));
 
     painter.end();
     _backingStore->endPaint();

@@ -14,8 +14,7 @@ Q_APPLICATION_STATIC(FlyCamPlugin, _flyCamPluginInstance);
 FlyCamPlugin::FlyCamPlugin(QObject *parent)
     : QGCCorePlugin(parent)
 {
-    QGuiApplication::setApplicationDisplayName(
-        QStringLiteral("FlyCam — AeroScope/AgroScope Drone Control Center"));
+    QGuiApplication::setApplicationDisplayName(QStringLiteral("FlyCam Delivery — Drone Delivery Platform"));
     qmlRegisterSingletonInstance("FlyCam.Core", 1, 0, "CargoBay", CargoBayController::instance());
     qmlRegisterSingletonInstance("FlyCam.Core", 1, 0, "Dispatcher", DispatcherClient::instance());
 }

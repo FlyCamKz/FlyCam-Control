@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>FlyCam AeroScope/AgroScope — диспетчерский центр</title>
+  <title>FlyCam Delivery — диспетчерский центр</title>
   <style>
     :root { color-scheme: light; --blue:#0b68ad; --ink:#17212b; --muted:#66717d; --line:#dbe2e8; --bg:#f3f6f8; --ok:#16845b; --warn:#ce7a00; --danger:#b42318; }
     * { box-sizing:border-box; }
@@ -25,28 +25,49 @@
     .dot { width:9px; height:9px; border-radius:50%; background:var(--warn); }
     .dot.ok { background:var(--ok); }
     form { display:grid; grid-template-columns:2fr 1fr 1fr 1fr auto; gap:8px; }
+    form[hidden] { display:none; }
     input,select,button { min-height:38px; border:1px solid var(--line); border-radius:8px; padding:7px 10px; font:inherit; }
     button { background:var(--blue); color:white; border-color:var(--blue); cursor:pointer; font-weight:600; }
     #connection { font-weight:600; }
     #connection.error { color:#b22; }
+    .notice { border-left:4px solid var(--warn); }
+    form label { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--muted); }
+    form button { align-self:end; }
+    .delivery-form { grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); }
+    .delivery-form [hidden] { display:none; }
+    .itinerary { white-space:normal; min-width:240px; overflow-wrap:anywhere; }
     .confidence { font-variant-numeric:tabular-nums; font-weight:700; }
     .alert-high { color:var(--danger); }
-    @media(max-width:900px) { .grid { grid-template-columns:repeat(2,1fr); } form { grid-template-columns:1fr; } .table-wrap { overflow:auto; } }
+    @media(max-width:900px) {
+      header { flex-direction:column; align-items:stretch; padding:16px; }
+      header > div:last-child { display:flex; flex-direction:column; gap:8px; }
+      header input { max-width:100%; }
+      .grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+      form { grid-template-columns:1fr; }
+      .table-wrap { overflow:auto; }
+    }
   </style>
 </head>
 <body>
   <header>
-    <div><h1>FlyCam</h1><small>AeroScope / AgroScope Drone Control Center · диспетчеризация</small></div>
+    <div><h1>FlyCam Delivery</h1><small>Drone Delivery Platform · диспетчерский центр</small></div>
     <div><label>API-ключ <input id="apiKey" type="password" autocomplete="off"></label> <span id="connection">Подключение…</span></div>
   </header>
   <main>
     <div class="grid">
       <div class="card"><span class="muted">БПЛА на связи</span><div class="metric" id="vehicleCount">0</div></div>
       <div class="card"><span class="muted">В полёте</span><div class="metric" id="flyingCount">0</div></div>
-      <div class="card"><span class="muted">Активные задания</span><div class="metric" id="missionCount">0</div></div>
+      <div class="card"><span class="muted">Активные рейсы</span><div class="metric" id="missionCount">0</div></div>
       <div class="card"><span class="muted">Обнаружения (лента)</span><div class="metric" id="detectionCount">0</div></div>
       <div class="card"><span class="muted">Последнее обновление</span><div class="metric" id="updatedAt">—</div></div>
     </div>
+
+    <section class="section card notice" aria-label="Ограничения версии">
+      <strong>Пилотная версия · ручной учёт доставки</strong>
+      <p>Паспорт заказа и статусы вводятся оператором. Интеграция с магазином и подтверждение вручения ещё не подключены.
+        Завершение рейса и команда открытия отсека не доказывают получение заказа.</p>
+      <span class="muted">Этот диспетчер не отправляет команды полёта или выдачи груза. Массу, упаковку и условия перевозки проверяют отдельно.</span>
+    </section>
 
     <section class="section card">
       <h2>БПЛА</h2>
@@ -54,23 +75,58 @@
     </section>
 
     <section class="section card">
-      <h2>Новое задание</h2>
-      <form id="missionForm">
-        <input name="name" required placeholder="Название задания">
-        <input name="origin" placeholder="Откуда">
-        <input name="destination" placeholder="Куда">
-        <input name="vehicleId" type="number" min="1" max="255" placeholder="ID БПЛА">
-        <button type="submit">Создать</button>
+      <h2>Новый рейс доставки</h2>
+      <form id="missionForm" class="delivery-form">
+        <label>Название рейса<input name="name" required maxlength="200" placeholder="Пилотный рейс"></label>
+        <label>Номер заказа<input name="orderReference" required maxlength="100" placeholder="Без имени и телефона клиента"></label>
+        <label>Масса с упаковкой, кг<input name="payloadMassKg" required type="number" min="0.001" step="any" placeholder="Измеренная масса"></label>
+        <label>Количество мест<input name="packageCount" required type="number" min="1" max="100" value="1"></label>
+        <label>Условия перевозки<select name="handling"><option value="ambient">Обычные</option><option value="chilled">Охлаждение</option><option value="frozen">Заморозка</option></select></label>
+        <label>Длина груза целиком, см<input name="cargoLength" type="number" min="0.001" step="any" placeholder="С упаковкой"></label>
+        <label>Ширина груза целиком, см<input name="cargoWidth" type="number" min="0.001" step="any" placeholder="С упаковкой"></label>
+        <label>Высота груза целиком, см<input name="cargoHeight" type="number" min="0.001" step="any" placeholder="С упаковкой"></label>
+        <label>Сценарий доставки<select name="scenario" id="scenario"><option value="round_trip">Туда-обратно</option><option value="one_way">В один конец</option><option value="three_point">Три точки</option></select></label>
+        <label>Склад погрузки<input name="warehouseSite" required maxlength="100" placeholder="ID площадки склада"></label>
+        <label>Место выдачи<input name="deliverySite" required maxlength="100" placeholder="ID площадки выдачи"></label>
+        <label id="startSiteField" hidden>Старт и возврат<input name="startSite" maxlength="100" disabled placeholder="ID исходной площадки"></label>
+        <label id="landingSiteField" hidden>Посадка после выдачи<input name="landingSite" maxlength="100" disabled placeholder="ID площадки возле получателя"></label>
+        <label>ID БПЛА<input name="vehicleId" type="number" min="1" max="255" placeholder="Можно назначить позже"></label>
+        <button type="submit">Создать рейс</button>
       </form>
+      <p id="scenarioDescription" class="muted" aria-live="polite"></p>
+      <p class="muted">Выбор охлаждения или заморозки фиксирует требование, но не подтверждает температуру груза.
+        Габариты задаются для всего груза с упаковкой: заполните три размера или оставьте все пустыми.
+        Схема сохраняется как черновик по ID площадок. Координаты, высоты, препятствия и запас энергии ещё не проверены.</p>
     </section>
 
     <section class="section card">
-      <h2>Задания</h2>
-      <div class="table-wrap"><table><thead><tr><th>ID</th><th>Название</th><th>Статус</th><th>БПЛА</th><th>Маршрут</th><th>Обновлено</th></tr></thead><tbody id="missions"></tbody></table></div>
+      <h2>Рейсы и заказы</h2>
+      <div class="table-wrap"><table><thead><tr><th>ID</th><th>Рейс / заказ</th><th>Груз</th><th>Статус рейса · вручную</th><th>БПЛА</th><th>Маршрут</th><th>Обновлено</th></tr></thead><tbody id="missions"></tbody></table></div>
     </section>
 
     <section class="section card">
-      <h2>Видеоаналитика: люди и транспорт</h2>
+      <h2>Журнал доставки</h2>
+      <p class="muted">Учёт по подтверждениям оператора. Изменение этапа не отправляет команды БПЛА или лебёдке. После первой записи паспорт и маршрут фиксируются.</p>
+      <form id="deliveryOpen">
+        <label>ID рейса <input id="deliveryMission" type="number" min="1" step="1" required></label>
+        <button type="submit">Открыть / обновить</button>
+      </form>
+      <p id="deliveryState" role="status"></p>
+      <form id="deliveryTransition" hidden>
+        <label>Следующий этап <select id="deliveryNext" required></select></label>
+        <label>Комментарий / причина <input id="deliveryNote" maxlength="2000"></label>
+        <label>Основание подтверждения выдачи <input id="deliveryEvidence" maxlength="500" placeholder="Номер акта или записи о передаче"></label>
+        <button id="deliverySubmit" type="submit">Записать этап</button>
+      </form>
+      <div class="table-wrap"><table><thead><tr><th>Версия</th><th>Время</th><th>Этап</th><th>Комментарий / подтверждение</th></tr></thead><tbody id="deliveryHistory"></tbody></table></div>
+      <button id="deliveryPreview" type="button" disabled>Показать последовательность сценария</button>
+      <p class="muted">Предпросмотр бизнес-сценария без моделирования полёта и без команд оборудованию.</p>
+      <ol id="deliverySteps"></ol>
+    </section>
+
+    <section class="section card">
+      <h2>Вспомогательная видеоаналитика: люди и транспорт</h2>
+      <p class="muted">Обнаружения не являются системой предотвращения столкновений или разрешением на выдачу груза.</p>
       <div class="table-wrap"><table><thead><tr><th>Время</th><th>БПЛА</th><th>Класс</th><th>Уверенность</th><th>Источник</th><th>Координаты БПЛА</th><th>Модель</th></tr></thead><tbody id="detections"></tbody></table></div>
     </section>
 
@@ -91,7 +147,10 @@
     async function api(path, options={}) {
       options.headers = {...headers(), ...(options.headers || {})};
       const response = await fetch(path, options);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) {
+        const detail=await response.json().catch(()=>({}));
+        throw new Error(detail.error || `HTTP ${response.status}`);
+      }
       return response.json();
     }
 
@@ -101,7 +160,7 @@
         const row=document.createElement('tr');
         const state=document.createElement('span'); state.className='status';
         const dot=document.createElement('span'); dot.className='dot'+(ageOk(vehicle.receivedAt)?' ok':'');
-        state.append(dot, document.createTextNode(vehicle.flying?'В полёте':vehicle.armed?'Вооружён':'На земле'));
+        state.append(dot, document.createTextNode(!ageOk(vehicle.receivedAt)?'Нет свежих данных':vehicle.flying?'В полёте':vehicle.armed?'Вооружён':'На земле'));
         const stateCell=document.createElement('td'); stateCell.append(state);
         const cargoState = !vehicle.cargoCommandedStateKnown
           ? 'Нет данных'
@@ -115,7 +174,8 @@
 
     function renderMissions(missions) {
       const body=el('missions'); body.replaceChildren();
-      const statusLabels={planned:'Запланировано',assigned:'Назначено',in_progress:'Выполняется',completed:'Завершено',cancelled:'Отменено'};
+      const statusLabels={planned:'Запланирован',assigned:'Борт назначен',in_progress:'Выполняется',completed:'Рейс завершён',cancelled:'Отменён'};
+      const handlingLabels={ambient:'Обычные',chilled:'Охлаждение',frozen:'Заморозка'};
       for (const mission of missions) {
         const row=document.createElement('tr');
         const statusSelect=document.createElement('select');
@@ -124,6 +184,7 @@
           statusSelect.append(option);
         }
         statusSelect.value=mission.status;
+        statusSelect.setAttribute('aria-label',`Статус рейса ${mission.id}`);
         statusSelect.addEventListener('change',async()=>{
           statusSelect.disabled=true;
           try {
@@ -135,7 +196,25 @@
           } finally { statusSelect.disabled=false; }
         });
         const statusCell=document.createElement('td'); statusCell.append(statusSelect);
-        row.append(td(mission.id),td(mission.name),statusCell,td(mission.vehicleId),td([mission.origin,mission.destination].filter(Boolean).join(' → ')||'—'),td(new Date(mission.updatedAt).toLocaleString()));
+        const delivery=mission.delivery;
+        const orderCell=td(mission.name);
+        const reference=document.createElement('div'); reference.className='muted';
+        reference.textContent=delivery?`Заказ: ${delivery.orderReference}`:'Без паспорта заказа';
+        orderCell.append(reference);
+        let cargo=delivery?`${delivery.payloadMassKg} кг · ${delivery.packageCount} мест · ${handlingLabels[delivery.handling]||delivery.handling}`:'—';
+        if (delivery?.cargoDimensionsCm) {
+          const size=delivery.cargoDimensionsCm;
+          cargo+=` · ${size.length} × ${size.width} × ${size.height} см`;
+        }
+        const draft=delivery?.routeDraft;
+        const routeCell=td(draft?itineraryText(draft):[mission.origin,mission.destination].filter(Boolean).join(' → ')||'—');
+        routeCell.className='itinerary';
+        if (draft) {
+          const caption=document.createElement('div'); caption.className='muted';
+          caption.textContent=`${scenarioLabels[draft.scenario]} · черновик схемы`;
+          routeCell.prepend(caption);
+        }
+        row.append(td(mission.id),orderCell,td(cargo),statusCell,td(mission.vehicleId),routeCell,td(new Date(mission.updatedAt).toLocaleString()));
         body.append(row);
       }
       el('missionCount').textContent=missions.filter(m=>['assigned','in_progress'].includes(m.status)).length;
@@ -179,21 +258,116 @@
         renderVehicles(vehicleData.vehicles); renderMissions(missionData.missions); renderEvents(eventData.events); renderDetections(detectionData.detections);
         el('updatedAt').textContent=new Date().toLocaleTimeString();
         const secured=location.protocol==='https:'||health.tls;
-        el('connection').textContent=secured?'Сервер доступен · защищённый канал':'Сервер доступен · локальный HTTP'; el('connection').className='';
+        el('connection').textContent=secured?'Сервер доступен · защищённый канал':'Сервер доступен · HTTP без TLS'; el('connection').className='';
       } catch (error) {
         el('connection').textContent=`Нет связи: ${error.message}`; el('connection').className='error';
       }
     }
 
+    const scenarioLabels={round_trip:'Туда-обратно',one_way:'В один конец',three_point:'Три точки'};
+    function itineraryText(draft) {
+      const warehouse=`${draft.warehouseSite} (погрузка)`;
+      const delivery=`${draft.deliverySite} (выдача)`;
+      if (draft.scenario==='three_point') return `${draft.startSite} (старт) → ${warehouse} → ${delivery} → ${draft.startSite} (возврат)`;
+      if (draft.scenario==='one_way') return `${warehouse} → ${delivery} → ${draft.landingSite} (посадка)`;
+      return `${warehouse} → ${delivery} → ${draft.warehouseSite} (возврат)`;
+    }
+    function updateScenarioFields() {
+      const scenario=el('scenario').value;
+      for (const [id,active] of [['startSiteField',scenario==='three_point'],['landingSiteField',scenario==='one_way']]) {
+        const field=el(id); field.hidden=!active;
+        const input=field.querySelector('input'); input.disabled=!active; input.required=active;
+      }
+      const descriptions={round_trip:'Склад: погрузка → место выдачи → возврат на склад.',one_way:'Склад: погрузка → место выдачи → посадка на отдельной площадке рядом с местом выдачи.',three_point:'Исходная площадка → склад: погрузка → место выдачи → возврат на исходную площадку.'};
+      el('scenarioDescription').textContent=descriptions[scenario];
+    }
+    el('scenario').addEventListener('change',updateScenarioFields);
+    updateScenarioFields();
+
     el('missionForm').addEventListener('submit', async event => {
       event.preventDefault();
-      const form=new FormData(event.currentTarget);
-      const payload=Object.fromEntries(form.entries());
+      const formElement=event.currentTarget;
+      const submitButton=formElement.querySelector('button[type="submit"]');
+      const form=new FormData(formElement);
+      const routeDraft={scenario:form.get('scenario'),warehouseSite:form.get('warehouseSite'),deliverySite:form.get('deliverySite')};
+      if (routeDraft.scenario==='three_point') routeDraft.startSite=form.get('startSite');
+      if (routeDraft.scenario==='one_way') routeDraft.landingSite=form.get('landingSite');
+      const payload={name:form.get('name'),origin:routeDraft.startSite||routeDraft.warehouseSite,destination:routeDraft.landingSite||routeDraft.startSite||routeDraft.warehouseSite,vehicleId:form.get('vehicleId'),delivery:{
+        orderReference:form.get('orderReference'),payloadMassKg:Number(form.get('payloadMassKg')),
+        packageCount:Number(form.get('packageCount')),handling:form.get('handling'),routeDraft
+      }};
+      const dimensions=[form.get('cargoLength'),form.get('cargoWidth'),form.get('cargoHeight')];
+      if (dimensions.some(value=>value!=='')) {
+        if (dimensions.some(value=>value===''||!Number.isFinite(Number(value))||Number(value)<=0)) {
+          alert('Укажите три положительных размера груза или оставьте все размеры пустыми.'); return;
+        }
+        payload.delivery.cargoDimensionsCm={length:Number(dimensions[0]),width:Number(dimensions[1]),height:Number(dimensions[2])};
+      }
       if (!payload.vehicleId) delete payload.vehicleId; else payload.vehicleId=Number(payload.vehicleId);
-      try { await api('/api/v1/missions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); event.currentTarget.reset(); refresh(); }
-      catch (error) { alert(`Не удалось создать задание: ${error.message}`); }
+      submitButton.disabled=true;
+      try { await api('/api/v1/missions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); formElement.reset(); updateScenarioFields(); await refresh(); }
+      catch (error) { alert(`Не удалось создать рейс: ${error.message}`); }
+      finally { submitButton.disabled=false; }
     });
 
+    const deliveryLabels={received:'Получен',validated:'Проверен оператором',scheduled:'Запланирован',loaded:'Загружен',in_transit:'В пути',awaiting_handover:'Ожидает выдачи',delivered:'Выдан — подтверждение оператора',returning:'Возвращается',returned:'Груз возвращён',cancelled:'Отменён',rejected:'Отклонён'};
+    let deliveryProgress=null;
+    let pendingTransition=null;
+    let deliveryBusy=false;
+    async function openDelivery(id) {
+      deliveryProgress=null;
+      el('deliveryTransition').hidden=true; el('deliveryPreview').disabled=true;
+      el('deliveryHistory').replaceChildren(); el('deliverySteps').replaceChildren();
+      const progress=await api(`/api/v1/missions/${id}/delivery`);
+      deliveryProgress=progress;
+      el('deliveryState').textContent=`Рейс ${id}: ${deliveryLabels[progress.state]} · версия ${progress.revision}`;
+      el('deliveryNext').replaceChildren();
+      for (const state of progress.allowedTransitions) {
+        const option=document.createElement('option'); option.value=state; option.textContent=deliveryLabels[state]; el('deliveryNext').append(option);
+      }
+      for (const event of progress.history) {
+        const row=document.createElement('tr');
+        row.append(td(event.revision),td(new Date(event.occurredAt).toLocaleString()),td(deliveryLabels[event.state]),td([event.operation.note,event.operation.evidence?.reference].filter(Boolean).join(' · ')));
+        el('deliveryHistory').append(row);
+      }
+      el('deliveryTransition').hidden=!progress.allowedTransitions.length;
+      el('deliveryPreview').disabled=!progress.passport?.routeDraft;
+    }
+    el('deliveryOpen').addEventListener('submit',async event=>{
+      event.preventDefault(); if(deliveryBusy)return;
+      deliveryBusy=true;
+      try {await openDelivery(Number(el('deliveryMission').value)); pendingTransition=null;}
+      catch(error){el('deliveryState').textContent=error.message;}
+      finally{deliveryBusy=false;}
+    });
+    el('deliveryTransition').addEventListener('submit',async event=>{
+      event.preventDefault(); if(deliveryBusy||!deliveryProgress)return;
+      const id=deliveryProgress.missionId;
+      const operation={state:el('deliveryNext').value,expectedRevision:deliveryProgress.revision};
+      const note=el('deliveryNote').value.trim(); if(note)operation.note=note;
+      if(operation.state==='delivered')operation.evidence={method:'operator_attestation',reference:el('deliveryEvidence').value.trim()};
+      const signature=JSON.stringify({id,operation});
+      if(!pendingTransition||pendingTransition.signature!==signature)pendingTransition={signature,requestId:crypto.randomUUID()};
+      operation.requestId=pendingTransition.requestId;
+      deliveryBusy=true; el('deliverySubmit').disabled=true;
+      try {
+        await api(`/api/v1/missions/${id}/delivery/transitions`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(operation)});
+        pendingTransition=null; el('deliveryNote').value=''; el('deliveryEvidence').value='';
+        await openDelivery(id);
+      } catch(error){el('deliveryState').textContent=`Запись не подтверждена: ${error.message}. Повторите запрос или обновите журнал.`;}
+      finally{deliveryBusy=false; el('deliverySubmit').disabled=false;}
+    });
+    el('deliveryPreview').addEventListener('click',async()=>{
+      if(!deliveryProgress||deliveryBusy)return;
+      const labels={start:'Старт',travel_to_warehouse:'Перелёт на склад',load:'Погрузка',travel_to_delivery:'Перелёт к месту выдачи',verify_handover_area:'Проверка зоны выдачи',lower_cargo:'Спуск груза',confirm_detachment:'Подтверждение отсоединения',recover_cable:'Уборка троса',travel_to_finish:'Перелёт к конечной площадке',land:'Посадка'};
+      deliveryBusy=true;
+      try {
+        const preview=await api(`/api/v1/missions/${deliveryProgress.missionId}/scenario-preview`);
+        el('deliverySteps').replaceChildren();
+        for(const step of preview.steps){const item=document.createElement('li'); item.textContent=`${labels[step.action]}: ${step.site}`; el('deliverySteps').append(item);}
+      } catch(error){el('deliveryState').textContent=error.message;}
+      finally{deliveryBusy=false;}
+    });
     refresh(); setInterval(refresh,2000);
   </script>
 </body>

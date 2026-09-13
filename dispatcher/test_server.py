@@ -2,21 +2,21 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
-import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
 try:
-    from .server import create_server, default_database_path
     from .crypto import DataEncryptor
+    from .server import create_server, default_database_path
 except ImportError:
-    from server import create_server, default_database_path
     from crypto import DataEncryptor
+    from server import create_server, default_database_path
 
 
 class DispatcherServerTest(unittest.TestCase):
@@ -46,7 +46,9 @@ class DispatcherServerTest(unittest.TestCase):
         headers = {"Content-Type": "application/json"}
         if authorized:
             headers["X-API-Key"] = api_key
-        request = urllib.request.Request(self.base_url + path, data=body, headers=headers, method=method)
+        request = urllib.request.Request(
+            self.base_url + path, data=body, headers=headers, method=method
+        )
         try:
             with urllib.request.urlopen(request, timeout=2) as response:
                 return response.status, json.loads(response.read())
@@ -58,6 +60,47 @@ class DispatcherServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload["status"], "ok")
         self.assertFalse(payload["tls"])
+
+    def test_delivery_journal_http_conflicts_and_preview(self) -> None:
+        status, mission = self.request(
+            "POST",
+            "/api/v1/missions",
+            {
+                "name": "Journal API",
+                "delivery": {
+                    "orderReference": "A-1",
+                    "payloadMassKg": 1,
+                    "routeDraft": {
+                        "scenario": "round_trip",
+                        "warehouseSite": "W",
+                        "deliverySite": "D",
+                    },
+                },
+            },
+        )
+        self.assertEqual(status, 201)
+        path = f"/api/v1/missions/{mission['id']}/delivery"
+        operation = {"state": "validated", "requestId": "a", "expectedRevision": 0}
+        self.assertEqual(
+            self.request("POST", path + "/transitions", operation, authorized=False)[0], 401
+        )
+        self.assertEqual(self.request("POST", path + "/transitions", operation)[0], 201)
+        self.assertEqual(self.request("POST", path + "/transitions", operation)[0], 200)
+        self.assertEqual(
+            self.request("POST", path + "/transitions", {**operation, "requestId": "b"})[0], 409
+        )
+        self.assertEqual(
+            self.request("PATCH", f"/api/v1/missions/{mission['id']}", {"delivery": None})[0], 409
+        )
+        status, progress = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(progress["revision"], 1)
+        status, preview = self.request("GET", f"/api/v1/missions/{mission['id']}/scenario-preview")
+        self.assertEqual(status, 200)
+        self.assertFalse(preview["commandsSent"])
+        self.assertEqual(
+            self.request("POST", "/api/v1/missions/999/delivery/transitions", operation)[0], 404
+        )
 
     def test_dashboard_is_served(self) -> None:
         with urllib.request.urlopen(self.base_url + "/", timeout=2) as response:
@@ -190,6 +233,84 @@ class DispatcherServerTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("between 1 and 255", payload["error"])
 
+    def test_delivery_passport_api_round_trip_and_validation(self) -> None:
+        passport = {
+            "orderReference": "PILOT-API-1",
+            "payloadMassKg": 1.2,
+            "packageCount": 1,
+            "handling": "ambient",
+        }
+        status, mission = self.request(
+            "POST", "/api/v1/missions", {"name": "Delivery", "delivery": passport}
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(mission["delivery"], passport)
+        status, result = self.request("GET", "/api/v1/missions")
+        self.assertEqual(status, 200)
+        self.assertEqual(result["missions"][0]["delivery"], passport)
+        status, _ = self.request(
+            "PATCH",
+            f"/api/v1/missions/{mission['id']}",
+            {"delivery": {**passport, "payloadMassKg": -1}},
+        )
+        self.assertEqual(status, 400)
+        status, updated = self.request(
+            "PATCH", f"/api/v1/missions/{mission['id']}", {"status": "completed"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["delivery"], passport)
+        self.assertNotIn("deliveredAt", updated)
+
+    def test_delivery_dashboard_explains_manual_status(self) -> None:
+        with urllib.request.urlopen(self.base_url + "/", timeout=2) as response:
+            content = response.read().decode("utf-8")
+        self.assertIn("FlyCam Delivery", content)
+        self.assertIn("не доказывают получение заказа", content)
+        self.assertIn('name="payloadMassKg"', content)
+        self.assertNotIn("AeroScope", content)
+
+    def test_route_draft_api_replacement_and_invalid_patch_are_atomic(self) -> None:
+        passport = {
+            "orderReference": "ROUTE-API-1",
+            "payloadMassKg": 1.2,
+            "packageCount": 1,
+            "handling": "ambient",
+            "cargoDimensionsCm": {"length": 20, "width": 30, "height": 40},
+            "routeDraft": {
+                "scenario": "round_trip",
+                "warehouseSite": "STORE",
+                "deliverySite": "SITE",
+            },
+        }
+        status, mission = self.request(
+            "POST", "/api/v1/missions", {"name": "Route", "delivery": passport}
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(mission["delivery"], passport)
+        url = f"/api/v1/missions/{mission['id']}"
+        updated_passport = {
+            **passport,
+            "routeDraft": {
+                **passport["routeDraft"],
+                "scenario": "three_point",
+                "startSite": "DEPOT",
+            },
+        }
+        status, mission = self.request("PATCH", url, {"delivery": updated_passport})
+        self.assertEqual(status, 200)
+        self.assertEqual(mission["delivery"], updated_passport)
+        invalid = {**passport, "routeDraft": {**passport["routeDraft"], "scenario": "one_way"}}
+        status, _ = self.request("PATCH", url, {"name": "Must not persist", "delivery": invalid})
+        self.assertEqual(status, 400)
+        _, data = self.request("GET", "/api/v1/missions")
+        saved = next(item for item in data["missions"] if item["id"] == mission["id"])
+        self.assertEqual(saved["name"], "Route")
+        self.assertEqual(saved["delivery"], updated_passport)
+        status, saved = self.request("PATCH", url, {"status": "completed"})
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["delivery"], updated_passport)
+        self.assertNotIn("deliveredAt", saved)
+
     def test_event_round_trip(self) -> None:
         status, created = self.request(
             "POST",
@@ -310,11 +431,40 @@ class DispatcherServerTest(unittest.TestCase):
             api_key="operator-secret",
         )
         self.assertEqual(status, 201)
-        status, audit = self.request(
-            "GET", "/api/v1/security/audit", api_key="admin-secret"
-        )
+        status, audit = self.request("GET", "/api/v1/security/audit", api_key="admin-secret")
         self.assertEqual(status, 200)
         self.assertGreaterEqual(len(audit["audit"]), 2)
+
+        status, mission = self.request(
+            "POST",
+            "/api/v1/missions",
+            {
+                "name": "Role delivery",
+                "delivery": {
+                    "orderReference": "R-1",
+                    "payloadMassKg": 1,
+                    "routeDraft": {
+                        "scenario": "round_trip",
+                        "warehouseSite": "W",
+                        "deliverySite": "D",
+                    },
+                },
+            },
+            api_key="operator-secret",
+        )
+        self.assertEqual(status, 201)
+        path = f"/api/v1/missions/{mission['id']}/delivery"
+        operation = {"state": "validated", "requestId": "role-check", "expectedRevision": 0}
+        for key in ("viewer-secret", "ingest-secret"):
+            self.assertEqual(
+                self.request("POST", path + "/transitions", operation, api_key=key)[0], 403
+            )
+        self.assertEqual(
+            self.request("POST", path + "/transitions", operation, api_key="operator-secret")[0],
+            201,
+        )
+        self.assertEqual(self.request("GET", path, api_key="viewer-secret")[0], 200)
+        self.assertEqual(self.request("GET", path, api_key="ingest-secret")[0], 403)
 
     def test_duplicate_role_keys_are_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "different key"):

@@ -1,14 +1,32 @@
-# FlyCam AeroScope/AgroScope Drone Control Center
+# FlyCam Delivery — Drone Delivery Platform
 
 Custom FlyCam build based on QGroundControl v5.1.3.
 
-Product name: **FlyCam AeroScope/AgroScope Drone Control Center**
+Product name: **FlyCam Delivery — Drone Delivery Platform**
 
 Brand: **FlyCam**
 
-Windows display title: **FlyCam — AeroScope/AgroScope Drone Control Center**
+Windows display title: **FlyCam Delivery — Drone Delivery Platform**
 
-## First-release profile
+## Delivery pilot customization
+
+The delivery edition changes the application name, full-screen splash, map badge,
+dispatcher dashboard and Windows package names. It adds a manually entered
+delivery passport to dispatcher missions; see the API and limitations in
+[`../dispatcher/README.md`](../dispatcher/README.md).
+
+There is no live merchant integration or proof-of-delivery workflow yet. Cargo
+actuation restrictions are unchanged: no new airborne release commands.
+The product title is positioning, not a claim of autonomous delivery readiness.
+
+The new application/package identity is `FlyCam-Delivery` / `kz.flycam.delivery`.
+Qt settings therefore use a separate identity: review connections, cargo output
+configuration and dispatcher access before use; do not blindly copy settings
+from another aircraft/application profile. Dispatcher executable names, database
+locations and environment variables stay compatible. Concurrent use of the old
+and new desktop applications with the same local server is not validated.
+
+## Inherited first-release profile
 
 - Windows x64
 - PX4 / Cube Orange

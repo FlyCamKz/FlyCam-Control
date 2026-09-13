@@ -1,6 +1,6 @@
 # Подключение Cube Orange и Futaba S3001
 
-Эта инструкция относится к первой версии FlyCam AeroScope/AgroScope Drone Control Center:
+Эта инструкция относится к первой версии FlyCam Delivery — Drone Delivery Platform:
 
 ## Несколько БПЛА
 

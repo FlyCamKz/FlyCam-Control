@@ -223,7 +223,7 @@ Item {
 
             QGCLabel {
                 Layout.alignment: Qt.AlignHCenter
-                text: qsTr("AeroScope / AgroScope")
+                text: qsTr("Delivery")
                 font.bold: true
                 font.pointSize: ScreenTools.smallFontPointSize
             }

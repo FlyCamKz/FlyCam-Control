@@ -290,8 +290,7 @@ void DispatcherClient::_sendNextTelemetry()
 
     QNetworkRequest request(endpoint);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    request.setHeader(QNetworkRequest::UserAgentHeader,
-                      QStringLiteral("FlyCam-AeroScope-AgroScope-Control-Center/1.0"));
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("FlyCam-Delivery/1.0"));
     request.setTransferTimeout(REQUEST_TIMEOUT_MS);
     if (!_apiKey.isEmpty()) {
         request.setRawHeader("X-API-Key", _apiKey.toUtf8());
@@ -340,8 +339,7 @@ void DispatcherClient::_sendEvent(const QJsonObject& event)
 
     QNetworkRequest request(endpoint);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    request.setHeader(QNetworkRequest::UserAgentHeader,
-                      QStringLiteral("FlyCam-AeroScope-AgroScope-Control-Center/1.0"));
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("FlyCam-Delivery/1.0"));
     request.setTransferTimeout(REQUEST_TIMEOUT_MS);
     if (!_apiKey.isEmpty()) {
         request.setRawHeader("X-API-Key", _apiKey.toUtf8());

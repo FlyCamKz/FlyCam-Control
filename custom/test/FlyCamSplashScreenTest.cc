@@ -96,6 +96,7 @@ private slots:
     void coversPrimaryScreen()
     {
         FlyCamSplashScreen splash;
+        QCOMPARE(splash.title(), QStringLiteral("FlyCam Delivery — Drone Delivery Platform"));
         splash.showFullScreen();
         QVERIFY(QTest::qWaitForWindowExposed(&splash));
         QCOMPARE(splash.visibility(), QWindow::FullScreen);

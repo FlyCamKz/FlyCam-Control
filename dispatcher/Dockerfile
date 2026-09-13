@@ -3,6 +3,7 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY server.py /app/server.py
 COPY crypto.py /app/crypto.py
+COPY delivery_flow.py /app/delivery_flow.py
 COPY requirements.txt /app/requirements.txt
 COPY web /app/web
 
