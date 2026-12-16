@@ -1,5 +1,7 @@
 #include "DispatcherClient.h"
 
+#include <cmath>
+
 #include <QtCore/QApplicationStatic>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
@@ -14,10 +16,13 @@
 #include <QtNetwork/QNetworkRequest>
 #include <QtPositioning/QGeoCoordinate>
 
+#include "BatteryFactGroupListModel.h"
 #include "CargoBayController.h"
+#include "MAVLinkLib.h"
 #include "QmlObjectListModel.h"
 #include "Vehicle/MultiVehicleManager.h"
 #include "Vehicle/Vehicle.h"
+#include "Vehicle/VehicleLinkManager.h"
 
 namespace {
 constexpr char SETTINGS_GROUP[] = "FlyCam/Dispatcher";
@@ -25,6 +30,7 @@ constexpr char ENABLED_KEY[] = "enabled";
 constexpr char SERVER_URL_KEY[] = "serverUrl";
 constexpr char API_KEY[] = "apiKey";
 constexpr int TELEMETRY_INTERVAL_MS = 1000;
+constexpr int SAMPLE_TIMEOUT_MS = 5000;
 constexpr int REQUEST_TIMEOUT_MS = 4000;
 constexpr int LOCAL_SERVER_PORT = 8088;
 #ifdef Q_OS_WIN
@@ -32,6 +38,27 @@ constexpr char BUNDLED_SERVER_EXECUTABLE[] = "FlyCam-Dispatcher-Server.exe";
 #else
 constexpr char BUNDLED_SERVER_EXECUTABLE[] = "FlyCam-Dispatcher-Server";
 #endif
+
+bool fresh(const QElapsedTimer& timer)
+{
+    return timer.isValid() && timer.elapsed() < SAMPLE_TIMEOUT_MS;
+}
+
+QUrl dispatcherEndpoint(const QString& base, const QString& suffix)
+{
+    const QUrl url(base.trimmed(), QUrl::StrictMode);
+    if (!url.isValid() || url.host().isEmpty() || url.authority().contains(QLatin1Char('@'))
+        || url.hasQuery() || url.hasFragment() || url.port() == 0
+        || (url.scheme() != QStringLiteral("http") && url.scheme() != QStringLiteral("https"))) {
+        return {};
+    }
+
+    QString prefix = url.toString(QUrl::FullyEncoded);
+    while (prefix.endsWith(QLatin1Char('/'))) {
+        prefix.chop(1);
+    }
+    return QUrl(prefix + suffix, QUrl::StrictMode);
+}
 }
 
 Q_APPLICATION_STATIC(DispatcherClient, _dispatcherClientInstance);
@@ -51,14 +78,22 @@ DispatcherClient::DispatcherClient(QObject* parent)
                    &DispatcherClient::_sendEvent);
 
     MultiVehicleManager* manager = MultiVehicleManager::instance();
-    (void) connect(manager, &MultiVehicleManager::vehicleAdded, this, [this](Vehicle*) {
+    for (int i = 0; i < manager->vehicles()->count(); ++i) {
+        _watchVehicle(qobject_cast<Vehicle*>(manager->vehicles()->get(i)));
+    }
+    (void) connect(manager, &MultiVehicleManager::vehicleAdded, this, [this](Vehicle* vehicle) {
+        _watchVehicle(vehicle);
         emit vehicleCountChanged();
         emit connectionStateChanged();
         if (_enabled) {
             _sendTelemetry();
         }
     });
-    (void) connect(manager, &MultiVehicleManager::vehicleRemoved, this, [this](Vehicle*) {
+    (void) connect(manager, &MultiVehicleManager::vehicleRemoved, this, [this](Vehicle* vehicle) {
+        if (vehicle) {
+            _sampleTimes.remove(vehicle);
+            _telemetryQueue.removeAll(vehicle->id());
+        }
         emit vehicleCountChanged();
         emit connectionStateChanged();
     });
@@ -70,6 +105,7 @@ DispatcherClient::DispatcherClient(QObject* parent)
 
 DispatcherClient::~DispatcherClient()
 {
+    _cancelTelemetry();
     _stopBundledLocalServer();
 }
 
@@ -90,7 +126,7 @@ QString DispatcherClient::statusText() const
         return tr("Диспетчер: %1").arg(_lastError);
     }
     if (_serverReachable) {
-        return tr("Диспетчер: телеметрия %1 БПЛА").arg(connectedVehicleCount());
+        return tr("Диспетчер: сервер доступен");
     }
     return tr("Диспетчер: проверка соединения");
 }
@@ -113,10 +149,7 @@ void DispatcherClient::setEnabled(bool enabled)
         _sendTelemetry();
     } else {
         _timer.stop();
-        _telemetryQueue.clear();
-        if (_reply) {
-            _reply->abort();
-        }
+        _cancelTelemetry();
         _setConnectionState(false);
     }
 
@@ -134,6 +167,7 @@ void DispatcherClient::setServerUrl(const QString& serverUrl)
         return;
     }
     const bool wasUsingBundledLocalServer = _usesBundledLocalServer();
+    _cancelTelemetry();
     _serverUrl = normalizedUrl;
     if (wasUsingBundledLocalServer && !_usesBundledLocalServer()) {
         _stopBundledLocalServer();
@@ -150,6 +184,7 @@ void DispatcherClient::setApiKey(const QString& apiKey)
     if (_apiKey == apiKey) {
         return;
     }
+    _cancelTelemetry();
     _apiKey = apiKey;
     _saveConfiguration();
     _setConnectionState(false);
@@ -161,9 +196,15 @@ void DispatcherClient::sendNow()
     _sendTelemetry();
 }
 
+QString DispatcherClient::dashboardUrl(const QString& serverUrl, bool monitor) const
+{
+    const QUrl url = dispatcherEndpoint(serverUrl, monitor ? QStringLiteral("/monitor") : QStringLiteral("/"));
+    return url.toString(QUrl::FullyEncoded);
+}
+
 bool DispatcherClient::_usesBundledLocalServer() const
 {
-    const QUrl serverUrl(_serverUrl);
+    const QUrl serverUrl = dispatcherEndpoint(_serverUrl, QStringLiteral("/"));
     const QString host = serverUrl.host();
     const bool loopbackHost = (host.compare(QStringLiteral("127.0.0.1"), Qt::CaseInsensitive) == 0)
         || (host.compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0)
@@ -220,6 +261,111 @@ void DispatcherClient::_stopBundledLocalServer()
     }
 }
 
+void DispatcherClient::_watchVehicle(Vehicle* vehicle)
+{
+    if (!vehicle || _sampleTimes.contains(vehicle)) {
+        return;
+    }
+    _sampleTimes.insert(vehicle, SampleTimes{});
+    if (auto* links = vehicle->vehicleLinkManager()) {
+        (void) connect(links, &VehicleLinkManager::communicationLostChanged, this, [this, vehicle](bool lost) {
+            auto times = _sampleTimes.find(vehicle);
+            if (lost && times != _sampleTimes.end()) {
+                times->contact.invalidate();
+                times->heartbeat.invalidate();
+                times->flightState.invalidate();
+                times->position.invalidate();
+                times->groundSpeed.invalidate();
+                times->relativeAltitude.invalidate();
+                times->battery.invalidate();
+            }
+        });
+    }
+
+    // Unchanged coordinates can be fresh on a stationary vehicle, while some Facts start at zero.
+    // Date the actual messages, following Vehicle's precedence for position and altitude sources.
+    (void) connect(vehicle, &Vehicle::mavlinkMessageReceived, this, [this, vehicle](const mavlink_message_t& msg) {
+        auto times = _sampleTimes.find(vehicle);
+        if (times == _sampleTimes.end() || msg.sysid != vehicle->id() || msg.msgid == MAVLINK_MSG_ID_RADIO_STATUS) {
+            return;
+        }
+        if (msg.msgid == MAVLINK_MSG_ID_BATTERY_STATUS) {
+            times->battery.start();
+        }
+        if (msg.compid != vehicle->defaultComponentId()) {
+            return;
+        }
+        times->contact.start();
+        switch (msg.msgid) {
+        case MAVLINK_MSG_ID_HEARTBEAT:
+            times->heartbeat.start();
+            break;
+        case MAVLINK_MSG_ID_EXTENDED_SYS_STATE: {
+            const auto state = mavlink_msg_extended_sys_state_get_landed_state(&msg);
+            if (state == MAV_LANDED_STATE_ON_GROUND || state == MAV_LANDED_STATE_IN_AIR
+                || state == MAV_LANDED_STATE_TAKEOFF || state == MAV_LANDED_STATE_LANDING) {
+                times->flightState.start();
+            } else {
+                times->flightState.invalidate();
+            }
+            break;
+        }
+        case MAVLINK_MSG_ID_GLOBAL_POSITION_INT:
+            if (!times->usesAltitudeMessage) {
+                times->relativeAltitude.start();
+            }
+            if (mavlink_msg_global_position_int_get_lat(&msg) || mavlink_msg_global_position_int_get_lon(&msg)) {
+                times->usesGlobalPosition = true;
+                times->position.start();
+            } else {
+                times->position.invalidate();
+            }
+            break;
+        case MAVLINK_MSG_ID_GPS_RAW_INT:
+            if (!times->usesGlobalPosition) {
+                if (mavlink_msg_gps_raw_int_get_fix_type(&msg) >= GPS_FIX_TYPE_3D_FIX) {
+                    times->position.start();
+                } else {
+                    times->position.invalidate();
+                }
+            }
+            break;
+        case MAVLINK_MSG_ID_ALTITUDE:
+            times->usesAltitudeMessage = true;
+            times->relativeAltitude.start();
+            break;
+        case MAVLINK_MSG_ID_VFR_HUD:
+            if (std::isfinite(mavlink_msg_vfr_hud_get_groundspeed(&msg))) {
+                times->groundSpeed.start();
+            } else {
+                times->groundSpeed.invalidate();
+            }
+            break;
+        case MAVLINK_MSG_ID_HIGH_LATENCY:
+        case MAVLINK_MSG_ID_HIGH_LATENCY2:
+            times->position.start();
+            times->groundSpeed.start();
+            times->battery.start();
+            times->relativeAltitude.invalidate();
+            break;
+        default:
+            break;
+        }
+    });
+}
+
+void DispatcherClient::_cancelTelemetry()
+{
+    _telemetryQueue.clear();
+    if (_reply) {
+        (void) disconnect(_reply.data(), &QNetworkReply::finished, this, &DispatcherClient::_handleReply);
+        _reply->abort();
+        _reply->deleteLater();
+        _reply = nullptr;
+    }
+    _lastTelemetryUtc.clear();
+}
+
 void DispatcherClient::_sendTelemetry()
 {
     if (!_enabled || _reply) {
@@ -231,7 +377,7 @@ void DispatcherClient::_sendTelemetry()
     for (int index = 0; index < vehicles->count(); ++index) {
         auto* vehicle = qobject_cast<Vehicle*>(vehicles->get(index));
         if (vehicle) {
-            _telemetryQueue.enqueue(_telemetryForVehicle(vehicle));
+            _telemetryQueue.enqueue(vehicle->id());
         }
     }
 
@@ -244,15 +390,32 @@ QJsonObject DispatcherClient::_telemetryForVehicle(Vehicle* vehicle) const
         return {};
     }
 
-    const QGeoCoordinate coordinate = vehicle->coordinate();
+    const auto* links = vehicle->vehicleLinkManager();
+    const bool linkLost = !links || links->communicationLost();
     QJsonObject telemetry {
         {QStringLiteral("timestampUtc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
         {QStringLiteral("vehicleId"), vehicle->id()},
-        {QStringLiteral("flightMode"), vehicle->flightMode()},
-        {QStringLiteral("armed"), vehicle->armed()},
-        {QStringLiteral("flying"), vehicle->flying()},
-        {QStringLiteral("mavlinkLossPercent"), vehicle->mavlinkLossPercent()},
+        {QStringLiteral("linkLost"), linkLost},
     };
+    if (linkLost) {
+        return telemetry;
+    }
+
+    const auto times = _sampleTimes.constFind(vehicle);
+    if (times == _sampleTimes.cend() || !fresh(times->contact)) {
+        return {};
+    }
+    if (fresh(times->heartbeat)) {
+        telemetry.insert(QStringLiteral("flightMode"), vehicle->flightMode());
+        telemetry.insert(QStringLiteral("armed"), vehicle->armed());
+    }
+    if (fresh(times->flightState)) {
+        telemetry.insert(QStringLiteral("flying"), vehicle->flying());
+    }
+    const double loss = vehicle->mavlinkLossPercent();
+    if (vehicle->mavlinkReceivedCount() > 0 && loss >= 0.0 && loss <= 100.0) {
+        telemetry.insert(QStringLiteral("mavlinkLossPercent"), loss);
+    }
 
     if (vehicle == MultiVehicleManager::instance()->activeVehicle()) {
         telemetry.insert(QStringLiteral("activeVehicle"), true);
@@ -263,10 +426,33 @@ QJsonObject DispatcherClient::_telemetryForVehicle(Vehicle* vehicle) const
         telemetry.insert(QStringLiteral("cargoStatus"), CargoBayController::instance()->statusText());
     }
 
-    if (coordinate.isValid()) {
+    const QGeoCoordinate coordinate = vehicle->coordinate();
+    if (fresh(times->position) && coordinate.isValid()
+        && (coordinate.latitude() != 0.0 || coordinate.longitude() != 0.0)) {
         telemetry.insert(QStringLiteral("latitude"), coordinate.latitude());
         telemetry.insert(QStringLiteral("longitude"), coordinate.longitude());
-        telemetry.insert(QStringLiteral("altitude"), coordinate.altitude());
+        if (std::isfinite(coordinate.altitude())) {
+            telemetry.insert(QStringLiteral("altitude"), coordinate.altitude());
+        }
+    }
+    const double relativeAltitude = vehicle->altitudeRelative()->rawValue().toDouble();
+    if (fresh(times->relativeAltitude) && std::isfinite(relativeAltitude)) {
+        telemetry.insert(QStringLiteral("relativeAltitude"), relativeAltitude);
+    }
+    const double speed = vehicle->groundSpeed()->rawValue().toDouble();
+    if (fresh(times->groundSpeed) && std::isfinite(speed) && speed >= 0.0) {
+        telemetry.insert(QStringLiteral("groundSpeed"), speed);
+    }
+    // Avoid representing an arbitrary battery as the entire energy system.
+    auto* batteries = vehicle->batteries();
+    if (fresh(times->battery) && batteries && batteries->count() == 1) {
+        auto* battery = qobject_cast<BatteryFactGroup*>(batteries->get(0));
+        if (battery) {
+            const double percent = battery->percentRemaining()->rawValue().toDouble();
+            if (percent >= 0.0 && percent <= 100.0) {
+                telemetry.insert(QStringLiteral("batteryPercent"), percent);
+            }
+        }
     }
 
     return telemetry;
@@ -278,17 +464,24 @@ void DispatcherClient::_sendNextTelemetry()
         return;
     }
 
-    const QUrl endpoint(_serverUrl + QStringLiteral("/api/v1/telemetry"));
-    if (!endpoint.isValid() || (endpoint.scheme() != QStringLiteral("http")
-                                && endpoint.scheme() != QStringLiteral("https"))) {
+    const QUrl endpoint = dispatcherEndpoint(_serverUrl, QStringLiteral("/api/v1/telemetry"));
+    if (!endpoint.isValid()) {
         _setConnectionState(false, tr("некорректный адрес сервера"));
         _telemetryQueue.clear();
         return;
     }
 
-    const QJsonObject telemetry = _telemetryQueue.dequeue();
+    // Sample at dispatch, not at queue creation: an earlier vehicle can take seconds to upload.
+    QJsonObject telemetry;
+    while (!_telemetryQueue.isEmpty() && telemetry.isEmpty()) {
+        telemetry = _telemetryForVehicle(MultiVehicleManager::instance()->getVehicleById(_telemetryQueue.dequeue()));
+    }
+    if (telemetry.isEmpty()) {
+        return;
+    }
 
     QNetworkRequest request(endpoint);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("FlyCam-Delivery/1.0"));
     request.setTransferTimeout(REQUEST_TIMEOUT_MS);
@@ -331,13 +524,13 @@ void DispatcherClient::_sendEvent(const QJsonObject& event)
         return;
     }
 
-    const QUrl endpoint(_serverUrl + QStringLiteral("/api/v1/events"));
-    if (!endpoint.isValid() || (endpoint.scheme() != QStringLiteral("http")
-                                && endpoint.scheme() != QStringLiteral("https"))) {
+    const QUrl endpoint = dispatcherEndpoint(_serverUrl, QStringLiteral("/api/v1/events"));
+    if (!endpoint.isValid()) {
         return;
     }
 
     QNetworkRequest request(endpoint);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("FlyCam-Delivery/1.0"));
     request.setTransferTimeout(REQUEST_TIMEOUT_MS);

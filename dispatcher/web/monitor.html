@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FlyCam · Мониторинг БПЛА</title>
+  <link rel="stylesheet" href="/monitor.css">
+  <script defer src="/track.js"></script>
+  <script defer src="/export.js"></script>
+  <script defer src="/monitor.js"></script>
+</head>
+<body>
+  <header>
+    <a class="brand" href="/" aria-label="FlyCam Delivery, диспетчерская">
+      <svg width="38" height="34" viewBox="0 0 38 34" aria-hidden="true">
+        <path fill="#58e1c5" d="M1 5h36L17 15 14 12 24 9H8Z M10 15l6 3 6-2-4 14Z"/>
+      </svg>FlyCam <span>Диспетчер</span>
+    </a>
+    <div class="tools">
+      <span class="state" id="server" role="status">Подключение…</span>
+      <button id="access" aria-expanded="false" aria-controls="login">Доступ</button>
+      <a class="button" href="/">Рейсы ↗</a>
+    </div>
+  </header>
+  <main>
+    <form id="login" class="bar" hidden>
+      <label>Ключ для просмотра <input type="password" id="apiKey" autocomplete="off" spellcheck="false"></label>
+      <button class="primary">Подключиться</button>
+      <button id="logout" type="button">Забыть ключ</button>
+      <span id="authHint" role="status"></span>
+    </form>
+    <div class="title">
+      <div><h1>Мониторинг БПЛА</h1><p id="fleet">Ожидание данных наземной станции</p></div>
+      <div class="tools">
+        <select id="vehicle" aria-label="Выберите борт"><option value="">Нет бортов</option></select>
+        <span id="signal" class="state" role="status">Нет данных</span>
+        <span id="age">—</span>
+      </div>
+    </div>
+    <div class="bar">
+      <div class="tools">
+        <button id="live" class="selected">В эфире</button>
+        <select id="window" aria-label="Период наблюдения">
+          <option value="5">5 мин</option><option value="15" selected>15 мин</option>
+          <option value="60">1 час</option>
+        </select>
+        <button id="period" aria-controls="dates" aria-expanded="false">Период UTC</button>
+        <span id="rangeLabel"></span>
+      </div>
+      <div class="tools">
+        <button id="exportCsv" disabled>↓ CSV</button>
+        <button id="exportGeo" disabled>↓ GeoJSON</button>
+        <button id="saveReport" disabled>↓ Отчёт HTML</button>
+      </div>
+    </div>
+    <form id="dates" class="bar" hidden>
+      <label>С · UTC <input id="from" type="datetime-local" step="1" required></label>
+      <label>По · UTC <input id="to" type="datetime-local" step="1" required></label>
+      <button class="primary">Показать</button>
+      <span id="dateError" role="alert"></span>
+    </form>
+    <div id="notice" role="alert" hidden></div>
+    <section id="stats" aria-label="Показания выбранного пакета">
+      <div><span>Режим полёта</span><strong id="mode">—</strong></div>
+      <div><span>Высота AMSL</span><strong id="alt">—</strong></div>
+      <div><span>Отн. высота</span><strong id="rel">—</strong></div>
+      <div><span>Скорость по земле</span><strong id="speed">—</strong></div>
+      <div><span>Заряд АКБ</span><strong id="battery">—</strong></div>
+      <div><span>Потери MAVLink</span><strong id="loss">—</strong></div>
+    </section>
+    <div class="layout">
+      <section class="card map">
+        <div class="head"><h2>Фактический трек</h2>
+          <div class="tools">
+            <button id="fit">Весь трек</button>
+            <button id="focus">К точке</button>
+            <button id="minus" aria-label="Отдалить">−</button><button id="plus" aria-label="Приблизить">+</button>
+          </div>
+        </div>
+        <svg id="track" role="img" aria-label="Трек в географической сетке"></svg>
+        <div class="foot"><span id="coords">Нет координат</span><span id="distance">—</span></div>
+      </section>
+      <section class="card plots">
+        <div class="head"><h2>Показания</h2><span id="samples"></span></div>
+        <div class="plot"><div class="head"><select id="fieldA" aria-label="Первый график"></select><b id="valueA">—</b></div>
+          <svg id="chartA" role="img" aria-label="Первый график по времени"></svg></div>
+        <div class="plot"><div class="head"><select id="fieldB" aria-label="Второй график"></select><b id="valueB">—</b></div>
+          <svg id="chartB" role="img" aria-label="Второй график по времени"></svg></div>
+      </section>
+    </div>
+    <section class="card scrub">
+      <div class="tools">
+        <button id="back" aria-label="Предыдущий пакет">‹</button>
+        <button id="next" aria-label="Следующий пакет">›</button>
+        <span id="position">Пакеты</span>
+      </div>
+      <input type="range" id="cursor" min="0" max="0" value="0" aria-label="Пакет телеметрии" disabled>
+      <time id="received">—</time>
+    </section>
+    <div id="quality">Разрывы более 10 с не соединяются. Время приёма указано в UTC.</div>
+    <div class="layout lists">
+      <section class="card"><div class="head"><h2>События борта</h2><span id="nEvents"></span></div><ol id="events"></ol></section>
+      <section class="card"><div class="head"><h2>Видеоаналитика</h2><span id="nDetections"></span></div><ol id="detections"></ol></section>
+    </div>
+    <footer>FlyCam Delivery · Только наблюдение. Географическая сетка без подложки. Обнаружения — записи модели, не число уникальных объектов.</footer>
+  </main>
+</body>
+</html>

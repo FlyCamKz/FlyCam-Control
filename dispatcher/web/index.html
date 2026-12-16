@@ -11,6 +11,9 @@
     header { background:white; border-bottom:1px solid var(--line); padding:14px 24px; display:flex; gap:20px; align-items:center; justify-content:space-between; }
     header h1 { margin:0; font-size:20px; }
     header small { color:var(--muted); }
+    a { color:var(--blue); font-weight:600; }
+    header a { background:var(--blue); color:white; text-decoration:none; padding:9px 16px; border-radius:8px; }
+    .table-wrap { overflow:auto; }
     main { max-width:1500px; margin:auto; padding:20px; }
     .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:14px; }
     .card { background:white; border:1px solid var(--line); border-radius:12px; padding:16px; box-shadow:0 2px 8px #2030400b; }
@@ -51,6 +54,7 @@
 <body>
   <header>
     <div><h1>FlyCam Delivery</h1><small>Drone Delivery Platform · диспетчерский центр</small></div>
+    <a href="/monitor">Мониторинг БПЛА →</a>
     <div><label>API-ключ <input id="apiKey" type="password" autocomplete="off"></label> <span id="connection">Подключение…</span></div>
   </header>
   <main>
@@ -142,7 +146,17 @@
     const headers = () => keyInput.value ? {'X-API-Key':keyInput.value} : {};
     const el = id => document.getElementById(id);
     const td = value => { const cell=document.createElement('td'); cell.textContent=value ?? '—'; return cell; };
-    const ageOk = received => Date.now() - Date.parse(received) < 5000;
+    function monitorCell(id) {
+      if (!id) return td('—');
+      const link=document.createElement('a');
+      link.href='/monitor?vehicleId='+encodeURIComponent(id);
+      link.textContent=id+' ↗';
+      link.title='Мониторинг борта '+id;
+      const cell=td(''); cell.append(link);
+      return cell;
+    }
+    const coordinates = v => Number.isFinite(v.latitude) && Number.isFinite(v.longitude)
+      ? v.latitude.toFixed(6)+', '+v.longitude.toFixed(6) : '—';
 
     async function api(path, options={}) {
       options.headers = {...headers(), ...(options.headers || {})};
@@ -154,22 +168,37 @@
       return response.json();
     }
 
-    function renderVehicles(vehicles) {
+    let snapshot, expiryTimer, pollingTimer, poll;
+    function renderVehicles() {
+      if (!snapshot) return;
+      const {vehicles, utc, tick}=snapshot;
+      const now=utc + performance.now() - tick;
+      const fresh=v=>!v.linkLost && now>=Date.parse(v.receivedAt) && now-Date.parse(v.receivedAt)<5000;
       const body=el('vehicles'); body.replaceChildren();
       for (const vehicle of vehicles) {
         const row=document.createElement('tr');
         const state=document.createElement('span'); state.className='status';
-        const dot=document.createElement('span'); dot.className='dot'+(ageOk(vehicle.receivedAt)?' ok':'');
-        state.append(dot, document.createTextNode(!ageOk(vehicle.receivedAt)?'Нет свежих данных':vehicle.flying?'В полёте':vehicle.armed?'Вооружён':'На земле'));
+        const dot=document.createElement('span'); dot.className='dot'+(fresh(vehicle)?' ok':'');
+        const label=vehicle.linkLost?'Связь потеряна':!fresh(vehicle)?'Нет свежих данных':
+          vehicle.flying===true?'В полёте':vehicle.armed===true?'Моторы активированы':
+          vehicle.flying===false?'На земле':'Пакеты поступают';
+        state.append(dot, document.createTextNode(label));
         const stateCell=document.createElement('td'); stateCell.append(state);
         const cargoState = !vehicle.cargoCommandedStateKnown
           ? 'Нет данных'
           : vehicle.cargoCommandedOpen ? 'Открыт (команда)' : 'Закрыт (команда)';
-        row.append(td(vehicle.vehicleId),stateCell,td(vehicle.flightMode),td(vehicle.latitude!=null?`${vehicle.latitude.toFixed(6)}, ${vehicle.longitude.toFixed(6)}`:'—'),td(vehicle.altitude!=null?vehicle.altitude.toFixed(1):'—'),td(vehicle.mavlinkLossPercent!=null?`${vehicle.mavlinkLossPercent.toFixed(1)} %`:'—'),td(cargoState),td(new Date(vehicle.receivedAt).toLocaleTimeString()));
+        const current=fresh(vehicle)?vehicle:{};
+        row.append(monitorCell(vehicle.vehicleId),stateCell,td(current.flightMode),td(coordinates(current)),
+          td(Number.isFinite(current.altitude)?current.altitude.toFixed(1):'—'),
+          td(Number.isFinite(current.mavlinkLossPercent)?current.mavlinkLossPercent.toFixed(1)+' %':'—'),
+          td(fresh(vehicle)?cargoState:'—'),td(new Date(vehicle.receivedAt).toLocaleString()));
         body.append(row);
       }
-      el('vehicleCount').textContent=vehicles.filter(v=>ageOk(v.receivedAt)).length;
-      el('flyingCount').textContent=vehicles.filter(v=>ageOk(v.receivedAt)&&v.flying).length;
+      el('vehicleCount').textContent=vehicles.filter(fresh).length;
+      el('flyingCount').textContent=vehicles.filter(v=>fresh(v)&&v.flying===true).length;
+      clearTimeout(expiryTimer);
+      const deadlines=vehicles.filter(fresh).map(v=>Date.parse(v.receivedAt)+5000);
+      if (deadlines.length) expiryTimer=setTimeout(renderVehicles, Math.ceil(Math.min(...deadlines)-now));
     }
 
     function renderMissions(missions) {
@@ -214,7 +243,7 @@
           caption.textContent=`${scenarioLabels[draft.scenario]} · черновик схемы`;
           routeCell.prepend(caption);
         }
-        row.append(td(mission.id),orderCell,td(cargo),statusCell,td(mission.vehicleId),routeCell,td(new Date(mission.updatedAt).toLocaleString()));
+        row.append(td(mission.id),orderCell,td(cargo),statusCell,monitorCell(mission.vehicleId),routeCell,td(new Date(mission.updatedAt).toLocaleString()));
         body.append(row);
       }
       el('missionCount').textContent=missions.filter(m=>['assigned','in_progress'].includes(m.status)).length;
@@ -224,7 +253,7 @@
       const body=el('events'); body.replaceChildren();
       for (const event of events) {
         const row=document.createElement('tr');
-        row.append(td(new Date(event.receivedAt).toLocaleString()),td(event.vehicleId),td(event.event||event.eventType),td(event.result),td(event.flightMode),td(event.latitude!=null?`${Number(event.latitude).toFixed(6)}, ${Number(event.longitude).toFixed(6)}`:'—'));
+        row.append(td(new Date(event.receivedAt).toLocaleString()),td(event.vehicleId),td(event.event||event.eventType),td(event.result),td(event.flightMode),td(coordinates(event)));
         body.append(row);
       }
     }
@@ -244,7 +273,7 @@
           td(labels[detection.objectClass]||detection.objectClass),
           confidenceCell,
           td(detection.source),
-          td(detection.latitude!=null?`${Number(detection.latitude).toFixed(6)}, ${Number(detection.longitude).toFixed(6)}`:'—'),
+          td(coordinates(detection)),
           td(detection.modelName||'—')
         );
         body.append(row);
@@ -253,14 +282,33 @@
     }
 
     async function refresh() {
+      clearTimeout(pollingTimer);
+      poll?.abort();
+      const controller=poll=new AbortController();
+      const timeout=setTimeout(()=>controller.abort(),6000);
+      const read=path=>api(path,{signal:controller.signal,cache:'no-store',redirect:'error'});
       try {
-        const [health,vehicleData,missionData,eventData,detectionData]=await Promise.all([api('/health'),api('/api/v1/vehicles'),api('/api/v1/missions'),api('/api/v1/events?limit=50'),api('/api/v1/detections?limit=200')]);
-        renderVehicles(vehicleData.vehicles); renderMissions(missionData.missions); renderEvents(eventData.events); renderDetections(detectionData.detections);
+        const [health,vehicleData,missionData,eventData,detectionData]=await Promise.all([
+          read('/health'),read('/api/v1/vehicles').then(data=>({...data,tick:performance.now()})),
+          read('/api/v1/missions'),read('/api/v1/events?limit=50'),read('/api/v1/detections?limit=200')
+        ]);
+        if (poll!==controller) return;
+        snapshot={vehicles:vehicleData.vehicles,utc:Date.parse(vehicleData.serverTime),tick:vehicleData.tick};
+        renderVehicles(); renderMissions(missionData.missions); renderEvents(eventData.events); renderDetections(detectionData.detections);
         el('updatedAt').textContent=new Date().toLocaleTimeString();
         const secured=location.protocol==='https:'||health.tls;
         el('connection').textContent=secured?'Сервер доступен · защищённый канал':'Сервер доступен · HTTP без TLS'; el('connection').className='';
       } catch (error) {
+        if (poll!==controller) return;
+        controller.abort();
+        snapshot=null;
+        clearTimeout(expiryTimer);
         el('connection').textContent=`Нет связи: ${error.message}`; el('connection').className='error';
+        el('vehicles').replaceChildren();
+        el('vehicleCount').textContent=el('flyingCount').textContent='—';
+      } finally {
+        clearTimeout(timeout);
+        if (poll===controller) pollingTimer=setTimeout(refresh,2000);
       }
     }
 
@@ -368,7 +416,7 @@
       } catch(error){el('deliveryState').textContent=error.message;}
       finally{deliveryBusy=false;}
     });
-    refresh(); setInterval(refresh,2000);
+    refresh();
   </script>
 </body>
 </html>
