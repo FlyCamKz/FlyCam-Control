@@ -109,6 +109,26 @@ class DispatcherServerTest(unittest.TestCase):
         self.assertIn("FlyCam", content)
         self.assertIn("диспетчерский центр", content)
 
+    def test_monitor_assets_are_public_but_data_and_other_files_are_not(self) -> None:
+        for path, mime in (
+            ("/monitor", "text/html"),
+            ("/monitor.css", "text/css"),
+            ("/monitor.js", "text/javascript"),
+            ("/export.js", "text/javascript"),
+            ("/track.js", "text/javascript"),
+        ):
+            with self.subTest(path=path), urllib.request.urlopen(
+                self.base_url + path, timeout=2
+            ) as response:
+                self.assertEqual(response.headers.get_content_type(), mime)
+                self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+                self.assertIn("connect-src 'self'", response.headers["Content-Security-Policy"])
+                self.assertTrue(response.read())
+        for kind in ("telemetry", "events", "detections"):
+            path = f"/api/v1/{kind}?vehicleId=1"
+            self.assertEqual(self.request("GET", path, authorized=False)[0], 401)
+        self.assertEqual(self.request("GET", "/server.py")[0], 404)
+
     def test_database_path_can_be_configured_from_environment(self) -> None:
         configured_path = Path(self.temp_directory.name) / "configured.sqlite3"
         with patch.dict(os.environ, {"FLYCAM_DB": str(configured_path)}):
@@ -142,6 +162,66 @@ class DispatcherServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(payload["vehicles"]), 1)
         self.assertEqual(payload["vehicles"][0]["vehicleId"], 1)
+        self.assertRegex(payload["serverTime"], r"T\d\d:\d\d:\d\d\.\d{3}Z$")
+        self.assertGreaterEqual(payload["serverTime"], payload["vehicles"][0]["receivedAt"])
+
+    def test_history_uses_server_utc_and_limits_after_filtering(self) -> None:
+        path = "/api/v1/telemetry"
+        for vehicle, second, height in ((1, 0, 2), (1, 1, 5), (1, 1, 6), (2, 1, 7), (1, 2, 9)):
+            now = f"2026-12-16T10:00:0{second}.100Z"
+            data = {"vehicleId": vehicle, "relativeAltitude": height, "receivedAt": "spoofed"}
+            with patch(f"{create_server.__module__}.utc_now", return_value=now):
+                self.assertEqual(self.request("POST", path, data)[0], 202)
+
+        path += "?vehicleId=1"
+        status, legacy = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual([p["relativeAltitude"] for p in legacy["telemetry"]], [9, 6, 5, 2])
+        self.assertEqual(legacy["limit"], 300)
+        self.assertFalse(legacy["truncated"])
+        self.assertEqual(legacy["telemetry"][0]["receivedAt"], "2026-12-16T10:00:02.100Z")
+
+        period = path + "&from=2026-12-16T10:00:01.1Z&to=2026-12-16T10:00:01.100Z"
+        _, exact = self.request("GET", period + "&limit=2")
+        self.assertEqual([p["relativeAltitude"] for p in exact["telemetry"]], [6, 5])
+        self.assertFalse(exact["truncated"])
+        _, recent = self.request("GET", period + "&limit=1")
+        self.assertEqual(recent["telemetry"], exact["telemetry"][:1])
+        self.assertTrue(recent["truncated"])
+        _, empty = self.request("GET", path + "&from=2026-12-16T10:00:03Z&limit=9999")
+        self.assertEqual(empty["telemetry"], [])
+        self.assertFalse(empty["truncated"])
+        self.assertEqual(empty["limit"], 5000)
+
+    def test_history_rejects_ambiguous_or_invalid_periods(self) -> None:
+        for query in (
+            "from=",
+            "from=2026-12-16T10:00:00Z&from=2026-12-16T10:00:01Z",
+            "to=2026-02-29T09:00:00Z",
+            "to=2026-12-16T09:00:00",
+            "from=2026-12-16T09:00:00.1234Z",
+            "from=2026-12-16T09:00:01Z&to=2026-12-16T09:00:00Z",
+        ):
+            with self.subTest(query=query):
+                status, _ = self.request("GET", "/api/v1/telemetry?vehicleId=1&" + query)
+                self.assertEqual(status, 400)
+
+    def test_optional_telemetry_fields(self) -> None:
+        path = "/api/v1/telemetry"
+        data = {"groundSpeed": 0, "relativeAltitude": -2.1, "batteryPercent": 0, "linkLost": False}
+        self.assertEqual(self.request("POST", path, {"vehicleId": 1, **data})[0], 202)
+        _, result = self.request("GET", path + "?vehicleId=1")
+        for key, value in data.items():
+            self.assertEqual(result["telemetry"][0][key], value)
+        for key, value in (
+            ("groundSpeed", -1),
+            ("relativeAltitude", "NaN"),
+            ("batteryPercent", 101),
+            ("batteryPercent", True),
+            ("linkLost", "false"),
+        ):
+            with self.subTest(field=key, value=value):
+                self.assertEqual(self.request("POST", path, {"vehicleId": 1, key: value})[0], 400)
 
     def test_encrypted_database_round_trip_and_no_plaintext_at_rest(self) -> None:
         self.server.shutdown()
@@ -176,6 +256,9 @@ class DispatcherServerTest(unittest.TestCase):
         status, vehicles = self.request("GET", "/api/v1/vehicles")
         self.assertEqual(status, 200)
         self.assertEqual(vehicles["vehicles"][0]["flightMode"], "SecretMission")
+        received = vehicles["vehicles"][0]["receivedAt"]
+        _, history = self.request("GET", f"/api/v1/telemetry?vehicleId=1&to={received}")
+        self.assertEqual(history["telemetry"], vehicles["vehicles"])
 
         connection = sqlite3.connect(database_path)
         try:
@@ -332,6 +415,53 @@ class DispatcherServerTest(unittest.TestCase):
         )
         self.assertEqual(status, 400)
         self.assertIn("must be an integer", payload["error"])
+
+    def test_activity_filters_vehicle_and_time_before_limit(self) -> None:
+        for kind, fields in (
+            ("events", {"event": "test"}),
+            ("detections", {"objectClass": "car", "confidence": 0.9}),
+        ):
+            with self.subTest(kind=kind):
+                path = "/api/v1/" + kind
+                for vehicle, second in ((3, 1), (3, 2), (8, 2), (3, 3)):
+                    now = f"2026-12-16T10:00:0{second}.000Z"
+                    data = {"vehicleId": vehicle, "receivedAt": "invalid", "id": -1, **fields}
+                    with patch(f"{create_server.__module__}.utc_now", return_value=now):
+                        status, posted = self.request("POST", path, data)
+                    self.assertEqual(status, 201)
+                    if kind == "events":
+                        self.assertEqual(posted["receivedAt"], now)
+                        self.assertGreater(posted["id"], 0)
+                    else:
+                        self.assertGreater(posted["detectionIds"][0], 0)
+                query = path + "?vehicleId=3&limit=1&to=2026-12-16T10:00:02Z"
+                _, result = self.request("GET", query)
+                self.assertTrue(result["truncated"])
+                self.assertEqual(len(result[kind]), 1)
+                row = result[kind][0]
+                self.assertEqual(row["vehicleId"], 3)
+                self.assertEqual(row["receivedAt"], "2026-12-16T10:00:02.000Z")
+                self.assertGreater(row["id"], 0)
+                _, result = self.request("GET", query + "&from=2026-12-16T10:00:02Z")
+                self.assertFalse(result["truncated"])
+                self.assertEqual(result[kind], [row])
+
+    def test_detections_skip_stale_or_disconnected_vehicle_position(self) -> None:
+        for vehicle, second, lost in ((1, 0, False), (2, 11, True)):
+            location = {"latitude": 43.2, "longitude": 76.9, "altitude": 100}
+            data = {"vehicleId": vehicle, "linkLost": lost, **location}
+            now = f"2026-12-16T10:00:{second:02d}.000Z"
+            with patch(f"{create_server.__module__}.utc_now", return_value=now):
+                self.assertEqual(self.request("POST", "/api/v1/telemetry", data)[0], 202)
+        batch = [{"vehicleId": n, "objectClass": "car", "confidence": 0.8} for n in (1, 2)]
+        path = "/api/v1/detections"
+        with patch(f"{create_server.__module__}.utc_now", return_value="2026-12-16T10:00:11.000Z"):
+            self.assertEqual(self.request("POST", path, {"detections": batch})[0], 201)
+        _, result = self.request("GET", path)
+        self.assertEqual(len(result["detections"]), 2)
+        for detection in result["detections"]:
+            for key in ("latitude", "longitude", "altitude", "telemetryReceivedAt"):
+                self.assertNotIn(key, detection)
 
     def test_detection_batch_round_trip(self) -> None:
         status, _ = self.request(

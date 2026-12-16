@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QtCore/QElapsedTimer>
+#include <QtCore/QHash>
 #include <QtCore/QJsonObject>
 #include <QtCore/QObject>
 #include <QtCore/QPointer>
@@ -42,6 +44,7 @@ public:
     void setApiKey(const QString& apiKey);
 
     Q_INVOKABLE void sendNow();
+    Q_INVOKABLE QString dashboardUrl(const QString& serverUrl, bool monitor) const;
 
 signals:
     void configurationChanged();
@@ -49,9 +52,23 @@ signals:
     void vehicleCountChanged();
 
 private:
+    struct SampleTimes {
+        QElapsedTimer contact;
+        QElapsedTimer heartbeat;
+        QElapsedTimer flightState;
+        QElapsedTimer position;
+        QElapsedTimer relativeAltitude;
+        QElapsedTimer groundSpeed;
+        QElapsedTimer battery;
+        bool usesAltitudeMessage = false;
+        bool usesGlobalPosition = false;
+    };
+
     bool _usesBundledLocalServer() const;
     void _startBundledLocalServer();
     void _stopBundledLocalServer();
+    void _watchVehicle(Vehicle* vehicle);
+    void _cancelTelemetry();
     void _sendTelemetry();
     void _sendNextTelemetry();
     QJsonObject _telemetryForVehicle(Vehicle* vehicle) const;
@@ -65,7 +82,8 @@ private:
     QProcess _localServerProcess;
     QNetworkAccessManager _networkManager;
     QPointer<QNetworkReply> _reply;
-    QQueue<QJsonObject> _telemetryQueue;
+    QQueue<int> _telemetryQueue;
+    QHash<Vehicle*, SampleTimes> _sampleTimes;
     bool _enabled = false;
     bool _serverReachable = false;
     QString _serverUrl = QStringLiteral("http://127.0.0.1:8088");

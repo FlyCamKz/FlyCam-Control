@@ -43,10 +43,54 @@ ROLE_PERMISSIONS = {
 }
 DETECTION_CLASS_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 MAX_DETECTIONS_PER_REQUEST = 100
+MAX_DETECTION_TELEMETRY_AGE = timedelta(seconds=10)
+UTC_BOUND = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?Z")
+WEB_ASSETS = {
+    "/": ("index.html", "text/html"),
+    "/monitor": ("monitor.html", "text/html"),
+    "/monitor.js": ("monitor.js", "text/javascript"),
+    "/export.js": ("export.js", "text/javascript"),
+    "/track.js": ("track.js", "text/javascript"),
+    "/monitor.css": ("monitor.css", "text/css"),
+}
 
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _time_bound(query: dict[str, list[str]], name: str) -> str | None:
+    """Normalize bounds to SQLite's fixed-width received_at representation."""
+    if name not in query:
+        return None
+    values = query[name]
+    if len(values) != 1 or not UTC_BOUND.fullmatch(values[0]):
+        raise ValueError(f"{name} must be a single UTC time: YYYY-MM-DDTHH:mm:ss[.SSS]Z")
+    try:
+        instant = datetime.fromisoformat(values[0])
+    except ValueError as error:
+        raise ValueError(f"invalid UTC time for {name}") from error
+    return instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _history_filter(
+    vehicle_id: int | None,
+    start: str | None,
+    end: str | None,
+    object_class: str | None = None,
+) -> tuple[str, list[Any]]:
+    filters = []
+    values = []
+    for condition, value in (
+        ("vehicle_id = ?", vehicle_id),
+        ("received_at >= ?", start),
+        ("received_at <= ?", end),
+        ("object_class = ?", object_class),
+    ):
+        if value is not None:
+            filters.append(condition)
+            values.append(value)
+    return ("WHERE " + " AND ".join(filters) if filters else ""), values
 
 
 def default_database_path() -> Path:
@@ -180,6 +224,8 @@ class Database:
                     payload TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS events_time ON events(received_at DESC);
+                CREATE INDEX IF NOT EXISTS events_vehicle_time
+                    ON events(vehicle_id, received_at DESC);
 
                 CREATE TABLE IF NOT EXISTS detections (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -194,6 +240,7 @@ class Database:
                     ON detections(vehicle_id, received_at DESC);
                 CREATE INDEX IF NOT EXISTS detections_class_time
                     ON detections(object_class, received_at DESC);
+                CREATE INDEX IF NOT EXISTS detections_time ON detections(received_at DESC);
 
                 CREATE TABLE IF NOT EXISTS security_audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -238,6 +285,7 @@ class Database:
                 ON CONFLICT(vehicle_id) DO UPDATE SET
                     received_at = excluded.received_at,
                     payload = excluded.payload
+                WHERE excluded.received_at >= telemetry_latest.received_at
                 """,
                 (vehicle_id, received_at, payload_json),
             )
@@ -263,17 +311,19 @@ class Database:
             for row in rows
         ]
 
-    def telemetry_history(self, vehicle_id: int, limit: int) -> list[dict[str, Any]]:
+    def telemetry_history(
+        self,
+        vehicle_id: int,
+        limit: int,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> list[dict[str, Any]]:
+        where, values = _history_filter(vehicle_id, start, end)
         with self._connection() as connection:
             rows = connection.execute(
-                """
-                SELECT received_at, payload
-                FROM telemetry_history
-                WHERE vehicle_id = ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (vehicle_id, limit),
+                f"SELECT received_at, payload FROM telemetry_history {where} "
+                "ORDER BY received_at DESC, id DESC LIMIT ?",
+                (*values, limit),
             ).fetchall()
         return [
             {
@@ -470,29 +520,40 @@ class Database:
             self._event_insert_count += 1
             if self._event_insert_count % 1000 == 0:
                 self._apply_retention(connection)
-        return {"id": event_id, "receivedAt": received_at, **payload}
+        return {**payload, "id": event_id, "receivedAt": received_at}
 
-    def list_events(self, limit: int) -> list[dict[str, Any]]:
+    def list_events(
+        self,
+        limit: int,
+        vehicle_id: int | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> list[dict[str, Any]]:
+        where, values = _history_filter(vehicle_id, start, end)
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT id, received_at, payload FROM events ORDER BY id DESC LIMIT ?", (limit,)
+                f"SELECT id, received_at, payload FROM events {where} "
+                "ORDER BY received_at DESC, id DESC LIMIT ?",
+                (*values, limit),
             ).fetchall()
         return [
             {
+                **json.loads(self._unprotect(row["payload"], "events.payload")),
                 "id": row["id"],
                 "receivedAt": row["received_at"],
-                **json.loads(self._unprotect(row["payload"], "events.payload")),
             }
             for row in rows
         ]
 
     def store_detections(self, detections: list[dict[str, Any]]) -> list[dict[str, Any]]:
         received_at = utc_now()
+        received_time = datetime.fromisoformat(received_at)
         stored: list[dict[str, Any]] = []
         telemetry_cache: dict[int, tuple[dict[str, Any], str] | None] = {}
         with self._connection() as connection:
             for detection in detections:
                 enriched_detection = dict(detection)
+                enriched_detection.pop("telemetryReceivedAt", None)
                 vehicle_id = int(enriched_detection["vehicleId"])
                 if vehicle_id not in telemetry_cache:
                     telemetry_row = connection.execute(
@@ -512,10 +573,20 @@ class Database:
                 latest_telemetry = telemetry_cache[vehicle_id]
                 if latest_telemetry:
                     telemetry_payload, telemetry_received_at = latest_telemetry
-                    for field in ("latitude", "longitude", "altitude"):
-                        if field not in enriched_detection and field in telemetry_payload:
-                            enriched_detection[field] = telemetry_payload[field]
-                    enriched_detection.setdefault("telemetryReceivedAt", telemetry_received_at)
+                    age = received_time - datetime.fromisoformat(telemetry_received_at)
+                    if (
+                        timedelta(0) <= age <= MAX_DETECTION_TELEMETRY_AGE
+                        and not telemetry_payload.get("linkLost")
+                        and "latitude" not in enriched_detection
+                        and "longitude" not in enriched_detection
+                        and telemetry_payload.get("latitude") is not None
+                        and telemetry_payload.get("longitude") is not None
+                    ):
+                        enriched_detection["latitude"] = telemetry_payload["latitude"]
+                        enriched_detection["longitude"] = telemetry_payload["longitude"]
+                        if telemetry_payload.get("altitude") is not None:
+                            enriched_detection.setdefault("altitude", telemetry_payload["altitude"])
+                        enriched_detection["telemetryReceivedAt"] = telemetry_received_at
 
                 payload_json = self._protect(
                     json.dumps(enriched_detection, ensure_ascii=False, separators=(",", ":")),
@@ -537,7 +608,7 @@ class Database:
                     ),
                 )
                 stored.append(
-                    {"id": int(cursor.lastrowid), "receivedAt": received_at, **enriched_detection}
+                    {**enriched_detection, "id": int(cursor.lastrowid), "receivedAt": received_at}
                 )
                 self._detection_insert_count += 1
             if self._detection_insert_count >= 1000:
@@ -550,28 +621,21 @@ class Database:
         limit: int,
         vehicle_id: int | None = None,
         object_class: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
     ) -> list[dict[str, Any]]:
-        filters: list[str] = []
-        values: list[Any] = []
-        if vehicle_id is not None:
-            filters.append("vehicle_id = ?")
-            values.append(vehicle_id)
-        if object_class:
-            filters.append("object_class = ?")
-            values.append(object_class)
-        where_clause = f"WHERE {' AND '.join(filters)}" if filters else ""
-        values.append(limit)
+        where, values = _history_filter(vehicle_id, start, end, object_class)
         with self._connection() as connection:
             rows = connection.execute(
-                f"SELECT id, received_at, payload FROM detections "
-                f"{where_clause} ORDER BY id DESC LIMIT ?",
-                values,
+                f"SELECT id, received_at, payload FROM detections {where} "
+                "ORDER BY received_at DESC, id DESC LIMIT ?",
+                (*values, limit),
             ).fetchall()
         return [
             {
+                **json.loads(self._unprotect(row["payload"], "detections.payload")),
                 "id": row["id"],
                 "receivedAt": row["received_at"],
-                **json.loads(self._unprotect(row["payload"], "detections.payload")),
             }
             for row in rows
         ]
@@ -664,18 +728,30 @@ def _validate_telemetry(payload: Any) -> dict[str, Any]:
     if "vehicleId" not in payload:
         raise ValueError("vehicleId is required")
     payload["vehicleId"] = _validate_vehicle_id(payload["vehicleId"])
+    payload.pop("receivedAt", None)
+    if "linkLost" in payload and not isinstance(payload["linkLost"], bool):
+        raise ValueError("linkLost must be a boolean")
+    # Qt serializes an unknown (NaN) altitude from a 2D fix as JSON null.
+    if payload.get("altitude") is None:
+        payload.pop("altitude", None)
 
     for field, minimum, maximum in (
         ("latitude", -90.0, 90.0),
         ("longitude", -180.0, 180.0),
         ("mavlinkLossPercent", 0.0, 100.0),
+        ("altitude", -math.inf, math.inf),
+        ("groundSpeed", 0.0, math.inf),
+        ("relativeAltitude", -math.inf, math.inf),
+        ("batteryPercent", 0.0, 100.0),
     ):
         if field in payload:
+            if isinstance(payload[field], bool):
+                raise ValueError(f"{field} must be numeric")
             try:
                 value = float(payload[field])
-            except (TypeError, ValueError) as error:
+            except (TypeError, ValueError, OverflowError) as error:
                 raise ValueError(f"{field} must be numeric") from error
-            if not minimum <= value <= maximum:
+            if not math.isfinite(value) or not minimum <= value <= maximum:
                 raise ValueError(f"{field} is outside the allowed range")
             payload[field] = value
 
@@ -806,6 +882,8 @@ def _validate_route_draft(payload: Any) -> dict[str, str]:
 def _validate_event(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("JSON object expected")
+    payload.pop("id", None)
+    payload.pop("receivedAt", None)
     if "vehicleId" in payload and payload["vehicleId"] is not None:
         payload["vehicleId"] = _validate_vehicle_id(payload["vehicleId"])
     if "eventType" in payload:
@@ -818,6 +896,8 @@ def _validate_event(payload: Any) -> dict[str, Any]:
 def _validate_detection(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("each detection must be a JSON object")
+    payload.pop("id", None)
+    payload.pop("receivedAt", None)
     if "vehicleId" not in payload:
         raise ValueError("vehicleId is required")
     payload["vehicleId"] = _validate_vehicle_id(payload["vehicleId"])
@@ -915,8 +995,9 @@ class DispatcherRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
-        if parsed.path == "/":
-            self._serve_file(self.web_root / "index.html", "text/html; charset=utf-8")
+        if parsed.path in WEB_ASSETS:
+            filename, mime_type = WEB_ASSETS[parsed.path]
+            self._serve_file(self.web_root / filename, mime_type + "; charset=utf-8")
             return
         if parsed.path == "/health":
             self._send_json(
@@ -936,7 +1017,7 @@ class DispatcherRequestHandler(BaseHTTPRequestHandler):
         if not self._authorized(permission):
             return
 
-        query = parse_qs(parsed.query)
+        query = parse_qs(parsed.query, keep_blank_values=True)
         parts = parsed.path.strip("/").split("/")
         if (
             len(parts) == 5
@@ -957,52 +1038,55 @@ class DispatcherRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
             return
         if parsed.path == "/api/v1/vehicles":
-            self._send_json(HTTPStatus.OK, {"vehicles": self.database.list_vehicles()})
-        elif parsed.path == "/api/v1/telemetry":
-            try:
-                vehicle_id = int(query.get("vehicleId", [""])[0])
-            except ValueError:
-                self._send_error_json(
-                    HTTPStatus.BAD_REQUEST, "vehicleId query parameter is required"
-                )
-                return
-            limit = _bounded_limit(query, default=300, maximum=5000)
             self._send_json(
-                HTTPStatus.OK,
-                {
-                    "vehicleId": vehicle_id,
-                    "telemetry": self.database.telemetry_history(vehicle_id, limit),
-                },
+                HTTPStatus.OK, {"vehicles": self.database.list_vehicles(), "serverTime": utc_now()}
             )
         elif parsed.path == "/api/v1/missions":
             self._send_json(HTTPStatus.OK, {"missions": self.database.list_missions()})
-        elif parsed.path == "/api/v1/events":
-            limit = _bounded_limit(query, default=100, maximum=1000)
-            self._send_json(HTTPStatus.OK, {"events": self.database.list_events(limit)})
-        elif parsed.path == "/api/v1/detections":
-            limit = _bounded_limit(query, default=100, maximum=5000)
+        elif parsed.path in {"/api/v1/telemetry", "/api/v1/events", "/api/v1/detections"}:
             try:
-                vehicle_id_value = query.get("vehicleId", [""])[0]
-                vehicle_id = _validate_vehicle_id(vehicle_id_value) if vehicle_id_value else None
-                object_class = query.get("class", [""])[0].strip().lower() or None
-                if object_class and not DETECTION_CLASS_PATTERN.fullmatch(object_class):
-                    raise ValueError("invalid class filter")
+                result = self._read_history(parts[-1], query)
             except ValueError as error:
                 self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
                 return
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "detections": self.database.list_detections(
-                        limit, vehicle_id=vehicle_id, object_class=object_class
-                    )
-                },
-            )
+            self._send_json(HTTPStatus.OK, result)
         elif parsed.path == "/api/v1/security/audit":
             limit = _bounded_limit(query, default=100, maximum=1000)
             self._send_json(HTTPStatus.OK, {"audit": self.database.list_security_audit(limit)})
         else:
             self._send_error_json(HTTPStatus.NOT_FOUND, "not found")
+
+    def _read_history(self, resource: str, query: dict[str, list[str]]) -> dict[str, Any]:
+        start = _time_bound(query, "from")
+        end = _time_bound(query, "to")
+        if start and end and start > end:
+            raise ValueError("from must not be later than to")
+        vehicle_id = None
+        if "vehicleId" in query:
+            if len(query["vehicleId"]) != 1:
+                raise ValueError("expected a single vehicleId")
+            vehicle_id = _validate_vehicle_id(query["vehicleId"][0])
+
+        # One extra record distinguishes an exact fit from a truncated time window.
+        if resource == "telemetry":
+            if vehicle_id is None:
+                raise ValueError("vehicleId query parameter is required")
+            limit = _bounded_limit(query, default=300, maximum=5000)
+            rows = self.database.telemetry_history(vehicle_id, limit + 1, start, end)
+        elif resource == "events":
+            limit = _bounded_limit(query, default=100, maximum=1000)
+            rows = self.database.list_events(limit + 1, vehicle_id, start, end)
+        else:
+            object_class = query.get("class", [""])[0].strip().lower() or None
+            if object_class and not DETECTION_CLASS_PATTERN.fullmatch(object_class):
+                raise ValueError("invalid class filter")
+            limit = _bounded_limit(query, default=100, maximum=5000)
+            rows = self.database.list_detections(limit + 1, vehicle_id, object_class, start, end)
+
+        result = {resource: rows[:limit], "limit": limit, "truncated": len(rows) > limit}
+        if vehicle_id is not None:
+            result["vehicleId"] = vehicle_id
+        return result
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)

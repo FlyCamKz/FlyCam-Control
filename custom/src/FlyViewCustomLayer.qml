@@ -358,6 +358,9 @@ Item {
             property bool selectedEnabled: Dispatcher.enabled
             property string selectedServerUrl: Dispatcher.serverUrl
             property string selectedApiKey: Dispatcher.apiKey
+            readonly property string dashboardUrl: Dispatcher.dashboardUrl(selectedServerUrl, false)
+            readonly property string monitorUrl: Dispatcher.dashboardUrl(selectedServerUrl, true)
+            acceptButtonEnabled: !selectedEnabled || dashboardUrl.length > 0
 
             onAccepted: {
                 Dispatcher.serverUrl = selectedServerUrl
@@ -395,11 +398,29 @@ Item {
                 }
 
                 QGCLabel { text: qsTr("Веб-панель") }
-                QGCButton {
+                RowLayout {
                     Layout.fillWidth: true
-                    text: qsTr("Открыть в браузере")
-                    enabled: dispatcherDialog.selectedServerUrl.trim().length > 0
-                    onClicked: Qt.openUrlExternally(dispatcherDialog.selectedServerUrl.trim())
+                    QGCButton {
+                        Layout.fillWidth: true
+                        text: qsTr("Мониторинг БПЛА")
+                        enabled: dispatcherDialog.monitorUrl.length > 0
+                        onClicked: Qt.openUrlExternally(dispatcherDialog.monitorUrl)
+                    }
+                    QGCButton {
+                        Layout.fillWidth: true
+                        text: qsTr("Доставка")
+                        enabled: dispatcherDialog.dashboardUrl.length > 0
+                        onClicked: Qt.openUrlExternally(dispatcherDialog.dashboardUrl)
+                    }
+                }
+
+                QGCLabel {
+                    Layout.columnSpan: 2
+                    Layout.preferredWidth: ScreenTools.defaultFontPixelWidth * 54
+                    visible: dispatcherDialog.dashboardUrl.length === 0
+                    text: qsTr("Нужен адрес HTTP или HTTPS без логина, пароля, параметров и фрагмента.")
+                    wrapMode: Text.WordWrap
+                    color: qgcPal.warningText
                 }
 
                 QGCLabel {

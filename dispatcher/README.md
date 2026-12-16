@@ -7,6 +7,13 @@ dashboard is available at `http://127.0.0.1:8088/`.
 
 The service deliberately has no endpoint for flight control or cargo-bay actuation.
 
+## Telemetry monitor
+
+Open `http://127.0.0.1:8088/monitor` or select a vehicle ID on the dashboard.
+Use the viewer role for read-only access. The live view and archive share one UTC
+timeline for track, charts and per-vehicle logs. See [Мониторинг и разбор полётов](MONITOR_RU.md)
+for freshness rules, exports, API limits and the bench checklist.
+
 ## Delivery journal (v0.3)
 
 The dashboard's **Журнал доставки** opens a mission by ID. It shows its current
@@ -83,7 +90,7 @@ built or tested here; the full `just` gates are unavailable in this environment.
 The FlyCam Windows installer includes `FlyCam-Dispatcher-Server.exe`. When the
 server address in FlyCam is `http://127.0.0.1:8088`, the application starts and
 stops this local server automatically. Enable telemetry in **Cargo Bay → Server**
-and use **Open in browser** to view the dashboard.
+and use **Мониторинг БПЛА** for telemetry or **Доставка** for the dashboard.
 
 The SQLite database and server log are stored in the current user's local
 application-data directory, so the installation folder remains read-only.
@@ -94,7 +101,7 @@ Requires Python 3.11 or newer. Install the pinned encryption dependency first:
 
 ```bash
 python -m pip install -r dispatcher/requirements.txt
-python server.py --host 127.0.0.1 --port 8088
+python dispatcher/server.py --host 127.0.0.1 --port 8088
 ```
 
 For a network-accessible deployment, use TLS and separate strong keys for each
@@ -200,7 +207,7 @@ Deployment and certification boundaries are described in
 ## Test
 
 ```bash
-python -m unittest -v dispatcher.test_crypto dispatcher.test_server dispatcher.test_delivery analytics.test_video_analytics custom.test.test_delivery_branding
+python -m unittest -v dispatcher.test_crypto dispatcher.test_server dispatcher.test_delivery dispatcher.test_delivery_flow analytics.test_video_analytics custom.test.test_delivery_branding
 ```
 
 ## Delivery passport (pilot, manually entered)
